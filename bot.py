@@ -725,6 +725,11 @@ def build_embed(item: dict[str, Any]) -> discord.Embed:
     return e
 
 
+def thread_title(item: dict[str, Any]) -> str:
+    t = f"{short_repo(item['repo'])} #{item['number']} · {item['title']}"
+    return t[:100]
+
+
 def check_summary(runs: list[dict], combined_state: str) -> str:
     total = len(runs)
     if total == 0:

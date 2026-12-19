@@ -35,6 +35,10 @@ COMMUNITY, GITHUB and BOT channels and both voice channels. Member has normal
 chat/voice permissions only (no admin, no moderation, no staff visibility).
 Admin and Moderator roles are never handed out automatically.
 
+**Voice channels:** camera / screen-share (`stream` permission) is disabled in
+all voice channels (`Lounge`, `Public Voice`, `Study Room`) for `@everyone`,
+Member and Moderator — voice chat only.
+
 ## Bot features
 
 - **Issue/PR cards**: one message per issue in `#issues`, one per PR in

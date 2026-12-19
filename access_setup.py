@@ -50,7 +50,6 @@ MEMBER_PERMS = P(
     use_external_emojis=True,
     connect=True,
     speak=True,
-    stream=True,
     use_voice_activation=True,
     use_application_commands=True,
     change_nickname=True,
@@ -59,11 +58,11 @@ MEMBER_PERMS = P(
 # per-channel type permission templates
 MEMBER_TEXT = P(view_channel=True, send_messages=True, send_messages_in_threads=True, embed_links=True, attach_files=True, read_message_history=True, add_reactions=True, use_external_emojis=True, use_application_commands=True)
 MEMBER_READ = P(view_channel=True, read_message_history=True, add_reactions=True, use_external_emojis=True, use_application_commands=True)
-MEMBER_VOICE = P(view_channel=True, connect=True, speak=True, stream=True, use_voice_activation=True, read_message_history=True, use_application_commands=True)
+MEMBER_VOICE = P(view_channel=True, connect=True, speak=True, use_voice_activation=True, read_message_history=True, use_application_commands=True)
 
 MOD_TEXT = P(view_channel=True, send_messages=True, send_messages_in_threads=True, embed_links=True, attach_files=True, read_message_history=True, add_reactions=True, use_external_emojis=True, use_application_commands=True, manage_messages=True, manage_threads=True, create_public_threads=True)
 MOD_READ = P(view_channel=True, read_message_history=True, add_reactions=True, use_external_emojis=True, use_application_commands=True, manage_messages=True, manage_threads=True)
-MOD_VOICE = P(view_channel=True, connect=True, speak=True, stream=True, use_voice_activation=True, priority_speaker=True, mute_members=True, move_members=True, read_message_history=True, use_application_commands=True)
+MOD_VOICE = P(view_channel=True, connect=True, speak=True, use_voice_activation=True, priority_speaker=True, mute_members=True, move_members=True, read_message_history=True, use_application_commands=True)
 
 BOT_TEXT = P(view_channel=True, send_messages=True, send_messages_in_threads=True, embed_links=True, attach_files=True, read_message_history=True, add_reactions=True, use_external_emojis=True, use_application_commands=True, manage_messages=True, manage_threads=True, create_public_threads=True)
 BOT_READ = BOT_TEXT
@@ -130,12 +129,14 @@ async def main():
     print("categories:", {k: v["id"] for k, v in cats.items()})
     bot_ov = or_ = None
 
+    NO_CAMERA = P(stream=True)
+
     def gate(allow_member: discord.Permissions, allow_mod: discord.Permissions, allow_bot: discord.Permissions, *, extra_deny_member=P.none()):
         return [
-            ov(EVERYONE, deny=P(view_channel=True)),
-            ov(member["id"], allow=allow_member, deny=extra_deny_member),
-            ov(mod["id"], allow=allow_mod),
-            ov(bot_role["id"], allow=allow_bot),
+            ov(EVERYONE, deny=P(view_channel=True) | NO_CAMERA),
+            ov(member["id"], allow=allow_member, deny=extra_deny_member | NO_CAMERA),
+            ov(mod["id"], allow=allow_mod, deny=NO_CAMERA),
+            ov(bot_role["id"], allow=allow_bot, deny=NO_CAMERA),
             ov(OWNER_ID, type_=1, allow=allow_member),
         ]
 
@@ -155,7 +156,7 @@ async def main():
     cat_member = MEMBER_PERMS
     for cname, cat in cats.items():
         if cname in ("COMMUNITY", "GITHUB", "BOT"):
-            await api.req("PATCH", f"/channels/{cat['id']}", {"permission_overwrites": gate(cat_member, MOD_TEXT | P(connect=True, speak=True, stream=True), BOT_TEXT)})
+            await api.req("PATCH", f"/channels/{cat['id']}", {"permission_overwrites": gate(cat_member, MOD_TEXT | P(connect=True, speak=True), BOT_TEXT)})
             print("category gated:", cname)
 
     # 3) Create / update Public Voice under COMMUNITY

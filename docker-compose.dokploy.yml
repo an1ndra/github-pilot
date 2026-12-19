@@ -1,0 +1,19 @@
+services:
+  github-pilot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      - DISCORD_TOKEN=${DISCORD_TOKEN}
+      - GITHUB_TOKEN=${GITHUB_TOKEN}
+      - GUILD_ID=${GUILD_ID}
+      - APP_ID=${APP_ID:-1583949523783389337}
+      - POLL_INTERVAL=${POLL_INTERVAL:-60}
+      - WATCH_ALL_DEFAULT=${WATCH_ALL_DEFAULT:-true}
+      - PING_ON_EVENTS=${PING_ON_EVENTS:-true}
+    volumes:
+      - github_pilot_data:/app/data
+
+volumes:
+  github_pilot_data:

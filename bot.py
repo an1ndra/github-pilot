@@ -1139,8 +1139,10 @@ class PilotBot(discord.Client):
 
     # ---- GitHub -> Discord (issues/PRs) ----
     async def _poll_loop(self):
+        log.info("Issue poll loop started")
         await asyncio.sleep(2)
         while not self.is_closed():
+            log.debug("poll loop tick")
             try:
                 await self.poll_once()
             except Exception:
@@ -1163,21 +1165,22 @@ class PilotBot(discord.Client):
 
     async def poll_once(self, *, full_reimport: bool = False, sync_repos: bool = True) -> None:
         async with self._poll_lock:
+            log.info("poll_once start (sync_repos=%s)", sync_repos)
             if sync_repos or not self.store.all_known_repos():
                 await self.sync_repos()
             watched = self.store.watched_repos()
             watched_set = set(watched)
             first_run = self.store.get_meta("last_poll") is None or full_reimport
+            log.info("poll_once: %d watched repos, first_run=%s", len(watched), first_run)
             if first_run:
                 count = 0
                 for repo in watched:
                     try:
                         items = await self.gh.list_repo_issues(repo, state="open")
                     except GitHubError as e:
-                        if e.status in (403, 404):
-                            continue
                         log.warning("list %s failed: %s", repo, e)
                         continue
+                    log.info("initial import: %s has %d open items", repo, len(items))
                     for issue in items:
                         try:
                             await self.handle_issue_upsert(issue, repo)

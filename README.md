@@ -15,6 +15,8 @@ requests and GitHub Actions runs into Discord and lets you manage them.
   - `#pull-requests` — text feed, one card per PR with live **Checks**
   - `#ci-status` — GitHub Actions workflow results
   - `#releases` (read-only), `#dev-log`
+- **STUDY** (Member+): `#notes` (study notes / `/note`), `#study-reminders`
+  (daily reminder, read-only for members), `Study Room` voice (focus sessions)
 - **BOT**: `#bot-commands`, `#bot-activity`
 - **STAFF** (hidden from `@everyone`; Admin/Moderator/bot only): `#staff-chat`,
   `#audit-log`, `#admin-notes`
@@ -68,8 +70,15 @@ Admin and Moderator roles are never handed out automatically.
 | `/rerun repo run_id [failed_only]` | Re-run a workflow run |
 | `/cancel repo run_id` | Cancel a running workflow |
 | `/workflows repo` | List workflow files in a repo |
+| `/reminder HH:MM message [channel] [tz]` | Set daily reminder (default channel `#study-reminders`, tz `Asia/Kolkata`) |
+| `/reminder-off [channel]` | Turn daily reminders off |
+| `/reminder-status` | List active daily reminders |
+| `/note text` | Post a formatted note in `#notes` |
 | `/watch`, `/unwatch`, `/watched` | Repo subscriptions |
 | `/sync` | Refresh repos, issues/PRs and CI runs now |
+
+A default daily study reminder is seeded at **19:00 IST** in `#study-reminders`;
+change it with `/reminder`.
 
 `repo` accepts `owner/name` or just the repo name (owner defaults to your
 GitHub login).

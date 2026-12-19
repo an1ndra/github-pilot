@@ -285,6 +285,10 @@ class Store:
         )
         self.db.commit()
 
+    def count_threads(self) -> int:
+        r = self.db.execute("SELECT COUNT(*) c FROM items WHERE thread_id IS NOT NULL").fetchone()
+        return int(r["c"])
+
     def count_items(self, kind: Optional[str] = None, state: Optional[str] = None) -> int:
         q = "SELECT COUNT(*) c FROM items WHERE 1=1"
         args: list[Any] = []
@@ -1193,7 +1197,7 @@ class PilotBot(discord.Client):
             watched = self.store.watched_repos()
             await self._notify(f"🔁 watched repos: {len(watched)}")
             watched_set = set(watched)
-            first_run = self.store.get_meta("last_poll") is None or full_reimport or self.store.count_items() == 0
+            first_run = self.store.get_meta("last_poll") is None or full_reimport or self.store.count_threads() == 0
             log.info("poll_once: %d watched repos, first_run=%s", len(watched), first_run)
             if first_run:
                 count = 0

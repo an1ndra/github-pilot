@@ -2,8 +2,7 @@
 
 Private Discord server **Workspace** (guild `1583950016534548654`) with the
 **GitHub Pilot** bot (`1583949523783389337`). It mirrors GitHub issues, pull
-requests and GitHub Actions runs into Discord and lets you manage them from
-Discord.
+requests and GitHub Actions runs into Discord and lets you manage them.
 
 ## Server layout
 
@@ -12,42 +11,42 @@ Discord.
 - **COMMUNITY** (Member+): `#general`, `#ideas`, `#off-topic`, `Lounge` voice,
   `Public Voice` voice.
 - **GITHUB** (Member+):
-  - `#issues` — forum, one thread per GitHub issue
-  - `#pull-requests` — forum, one thread per PR, card shows live **Checks**
+  - `#issues` — text feed, one card message per GitHub issue
+  - `#pull-requests` — text feed, one card per PR with live **Checks**
   - `#ci-status` — GitHub Actions workflow results
   - `#releases` (read-only), `#dev-log`
 - **BOT**: `#bot-commands`, `#bot-activity`
 - **STAFF** (hidden from `@everyone`; Admin/Moderator/bot only): `#staff-chat`,
   `#audit-log`, `#admin-notes`
 
+Why no forum threads: Discord always lists active forum threads in the sidebar
+(separate threads list) even when the category is collapsed, so the list could
+not be collapsed. The text-feed layout keeps `GITHUB` to four normal channels —
+collapsing the **GITHUB** category now hides `#issues`, `#pull-requests`,
+`#ci-status`, `#releases` and `#dev-log` cleanly.
+
 ### Access / rules gate
 
 New members only see **START HERE** (including `#rules`). In `#rules`, click
-**✅ I accept the rules** — the bot then assigns the **Member** role, unlocking
+**✅ I accept the rules** — the bot assigns the **Member** role, unlocking
 COMMUNITY, GITHUB and BOT channels and both voice channels. Member has normal
 chat/voice permissions only (no admin, no moderation, no staff visibility).
 Admin and Moderator roles are never handed out automatically.
 
-> Discord does not offer a per-forum collapse in the sidebar; the nested posts
-> list for `#issues` and `#pull-requests` shows while the **GITHUB** category
-> is expanded. Click the **GITHUB** category header to collapse/re-open both
-> lists together.
-
 ## Bot features
 
-- **Forum threads**: one thread per issue in `#issues` and per PR in
-  `#pull-requests`. Card buttons: 💬 Comment · 🔒 Close/🔓 Reopen · 🏷️ Labels ·
+- **Issue/PR cards**: one message per issue in `#issues`, one per PR in
+  `#pull-requests`. Buttons: 💬 Comment · 🔒 Close/🔓 Reopen · 🏷️ Labels ·
   👤 Assign · 🔗 Open on GitHub.
-- **Reply directly in Discord**: type in an issue/PR thread — the message is
-  posted as a GitHub comment. GitHub comments and reviews are mirrored into the
-  same thread. Closed/merged items are locked and archived; reopened items are
-  unlocked.
+- **Reply directly in Discord**: use Discord's Reply on a card message, or the
+  💬 Comment button — your text becomes a GitHub comment. GitHub comments and PR
+  reviews appear as Discord replies attached to the same card. No thread list.
 - **CI status**: PR cards show a Checks field (✅ passed / ❌ failed / ⏳
   pending). Completed workflow runs refresh matching PR cards.
 - **#ci-status**: each completed Actions run is posted with workflow, repo,
   branch, event, actor, commit, failed jobs and failing step names, plus a link
   to logs. Failures ping you. Initial start seeds runs from the last 24 h.
-- **#bot-activity**: bot online, initial import summary and poll errors.
+- **#bot-activity**: reserved for status/log messages.
 
 ### Slash commands
 
@@ -81,17 +80,15 @@ GitHub login).
   (`data/state.db`), two polling loops: issues/PRs every 60 s, Actions runs
   every 90 s.
 - Watches all repos you own/collaborate on with push access (non-archived,
-  issues enabled), minus `/unwatch` overrides. Refresh the repo list with
-  `/sync` or on restart.
+  issues enabled), minus `/unwatch` overrides.
 - PR check status comes from check-runs + combined commit status APIs for the
   PR head commit.
 - GitHub writes use your classic PAT (`repo`, `read:org`, no expiry) as
   `@an1ndra`; Discord messages go through the bot.
 - Tokens live only in runtime env vars: on Dokploy in the compose service env;
   locally in `.env` (mode 600).
-- Scripts: `server_setup.py` (server layout/roles/content), `access_setup.py`
-  (Member permissions, channel gating, Public Voice channel),
-  `sync_commands.py` (re-register slash commands).
+- Scripts: `server_setup.py`, `access_setup.py` (Member permissions, gating,
+  Public Voice channel), `sync_commands.py` (re-register slash commands).
 
 ## Deployment (Dokploy)
 
@@ -108,7 +105,7 @@ built from the public repository
 - Redeploy: Dokploy dashboard → compose service → Deploy, or
   `POST /api/compose.deploy` with the compose id.
 
-After changing slash command definitions, sync them manually:
+After changing slash command definitions, run:
 
 ```bash
 cd ~/Develop/github-pilot && ./venv/bin/python sync_commands.py

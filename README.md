@@ -15,8 +15,8 @@ requests and GitHub Actions runs into Discord and lets you manage them.
   - `#pull-requests` — text feed, one card per PR with live **Checks**
   - `#ci-status` — GitHub Actions workflow results
   - `#releases` (read-only), `#dev-log`
-- **STUDY** (Member+): `#notes` (study notes / `/note`), `#study-reminders`
-  (daily reminder, read-only for members), `Study Room` voice (focus sessions)
+- **STUDY** (private — server owner only): `#notes` (study notes / `/note`),
+  `#study-reminders` (daily reminder), `Study Room` voice (focus sessions)
 - **BOT**: `#bot-commands`, `#bot-activity`
 - **STAFF** (hidden from `@everyone`; Admin/Moderator/bot only): `#staff-chat`,
   `#audit-log`, `#admin-notes`

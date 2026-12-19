@@ -1158,18 +1158,13 @@ class PilotBot(discord.Client):
     # ---- GitHub -> Discord (issues/PRs) ----
     async def _poll_loop(self):
         log.info("Issue poll loop started")
-        await self._notify("🔁 issue poll loop entered")
         await asyncio.sleep(2)
-        first_tick = True
         while not self.is_closed():
             try:
                 await self.poll_once()
-                if first_tick:
-                    await self._notify("🔁 issue poll first tick done")
             except Exception as e:
                 log.exception("poll failed")
                 await self._notify(f"❌ Issue poll failed: {e!r}")
-            first_tick = False
             await asyncio.sleep(POLL_INTERVAL)
 
     async def sync_repos(self) -> list[str]:
@@ -1189,13 +1184,9 @@ class PilotBot(discord.Client):
     async def poll_once(self, *, full_reimport: bool = False, sync_repos: bool = True) -> None:
         async with self._poll_lock:
             log.info("poll_once start (sync_repos=%s)", sync_repos)
-            await self._notify("🔁 poll_once entered")
             if sync_repos or not self.store.all_known_repos():
-                await self._notify("🔁 syncing repo list...")
                 await self.sync_repos()
-                await self._notify("🔁 repo list synced")
             watched = self.store.watched_repos()
-            await self._notify(f"🔁 watched repos: {len(watched)}")
             watched_set = set(watched)
             first_run = self.store.get_meta("last_poll") is None or full_reimport or self.store.count_threads() == 0
             log.info("poll_once: %d watched repos, first_run=%s", len(watched), first_run)

@@ -997,9 +997,23 @@ class PilotBot(discord.Client):
         self._resolve_guild()
         await self._ensure_structure()
         log.info("Channel structure ready; registering views and starting pollers")
-        self._register_loaded_views()
-        asyncio.create_task(self._poll_loop())
-        asyncio.create_task(self._ci_loop())
+        try:
+            self._register_loaded_views()
+            asyncio.create_task(self._poll_loop())
+            asyncio.create_task(self._ci_loop())
+            await self._notify("✅ GitHub Pilot online — issue/PR polling and CI polling started.")
+        except Exception as e:
+            log.exception("on_ready setup failed")
+            await self._notify(f"❌ on_ready setup failed: {e!r}")
+
+    async def _notify(self, text: str) -> None:
+        ch = self.channels.get("activity")
+        if ch is None:
+            return
+        try:
+            await ch.send(text[:1900])
+        except Exception:
+            log.exception("notify failed")
 
     async def close(self):
         try:
@@ -1142,11 +1156,11 @@ class PilotBot(discord.Client):
         log.info("Issue poll loop started")
         await asyncio.sleep(2)
         while not self.is_closed():
-            log.debug("poll loop tick")
             try:
                 await self.poll_once()
-            except Exception:
+            except Exception as e:
                 log.exception("poll failed")
+                await self._notify(f"❌ Issue poll failed: {e!r}")
             await asyncio.sleep(POLL_INTERVAL)
 
     async def sync_repos(self) -> list[str]:
@@ -1188,6 +1202,7 @@ class PilotBot(discord.Client):
                         except Exception:
                             log.exception("initial import failed for %s#%s", repo, issue.get("number"))
                 log.info("Initial import: %d open items across %d repos", count, len(watched))
+                await self._notify(f"📥 Initial import complete: {count} open items across {len(watched)} repos.")
                 self.store.set_meta("last_poll", iso(datetime.now(timezone.utc)))
                 return
 
@@ -1419,8 +1434,9 @@ class PilotBot(discord.Client):
             try:
                 await self.poll_ci(first=first)
                 first = False
-            except Exception:
+            except Exception as e:
                 log.exception("CI poll failed")
+                await self._notify(f"❌ CI poll failed: {e!r}")
             await asyncio.sleep(CI_POLL_INTERVAL)
 
     async def poll_ci(self, *, first: bool = False, sync_repos: bool = False) -> None:

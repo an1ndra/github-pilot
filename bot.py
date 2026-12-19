@@ -57,7 +57,7 @@ GUILD_ID = int(ENV.get("GUILD_ID") or os.environ.get("GUILD_ID") or "0")
 POLL_INTERVAL = int(ENV.get("POLL_INTERVAL") or "60")
 CI_POLL_INTERVAL = int(ENV.get("CI_POLL_INTERVAL") or "90")
 WATCH_ALL_DEFAULT = (ENV.get("WATCH_ALL_DEFAULT") or "true").lower() != "false"
-FEED_LAYOUT = "forum-v3"
+FEED_LAYOUT = "feed-v4"
 
 
 # --------------------------------------------------------------------------- #
@@ -161,11 +161,11 @@ class Store:
     def migrate_layout(self) -> None:
         if self.get_meta("feed_layout") == FEED_LAYOUT:
             return
-        # old feed-layout state is incompatible with the forum-thread layout
+        # old forum-thread state is incompatible with the feed layout
         for t in ("items", "comments", "reviews"):
             self.db.execute(f"DELETE FROM {t}")
         self.db.execute("DELETE FROM channels WHERE name IN ('issues','pull-requests')")
-        self.db.execute("DELETE FROM meta WHERE key IN ('last_poll')")
+        self.db.execute("DELETE FROM meta WHERE key = 'last_poll'")
         self.set_meta("feed_layout", FEED_LAYOUT)
         self.db.commit()
 
@@ -233,14 +233,11 @@ class Store:
     def get_item_by_message(self, message_id: int) -> Optional[sqlite3.Row]:
         return self.db.execute("SELECT * FROM items WHERE message_id=?", (message_id,)).fetchone()
 
-    def get_item_by_thread(self, thread_id: int) -> Optional[sqlite3.Row]:
-        return self.db.execute("SELECT * FROM items WHERE thread_id=?", (thread_id,)).fetchone()
-
     def upsert_item(self, item: dict[str, Any]) -> None:
         self.db.execute(
             """
-            INSERT INTO items(repo,number,kind,title,state,url,author,thread_id,message_id,gh_updated_at,labels,assignees,ci_status,head_ref,head_sha)
-            VALUES(:repo,:number,:kind,:title,:state,:url,:author,:thread_id,:message_id,:gh_updated_at,:labels,:assignees,:ci_status,:head_ref,:head_sha)
+            INSERT INTO items(repo,number,kind,title,state,url,author,message_id,gh_updated_at,labels,assignees,ci_status,head_ref,head_sha)
+            VALUES(:repo,:number,:kind,:title,:state,:url,:author,:message_id,:gh_updated_at,:labels,:assignees,:ci_status,:head_ref,:head_sha)
             ON CONFLICT(repo,number) DO UPDATE SET
               kind=excluded.kind, title=excluded.title, state=excluded.state, url=excluded.url,
               author=excluded.author, gh_updated_at=excluded.gh_updated_at,
@@ -248,7 +245,6 @@ class Store:
               ci_status=COALESCE(NULLIF(excluded.ci_status,''), items.ci_status),
               head_ref=COALESCE(NULLIF(excluded.head_ref,''), items.head_ref),
               head_sha=COALESCE(NULLIF(excluded.head_sha,''), items.head_sha),
-              thread_id=COALESCE(excluded.thread_id, items.thread_id),
               message_id=COALESCE(excluded.message_id, items.message_id)
             """,
             {
@@ -259,7 +255,6 @@ class Store:
                 "state": item["state"],
                 "url": item.get("url") or "",
                 "author": item.get("author") or "",
-                "thread_id": item.get("thread_id"),
                 "message_id": item.get("message_id"),
                 "gh_updated_at": item.get("gh_updated_at") or "",
                 "labels": json.dumps(item.get("labels") or []),
@@ -277,17 +272,6 @@ class Store:
             (message_id, repo, number),
         )
         self.db.commit()
-
-    def set_item_thread(self, repo: str, number: int, thread_id: int, message_id: int) -> None:
-        self.db.execute(
-            "UPDATE items SET thread_id=?, message_id=? WHERE repo=? AND number=?",
-            (thread_id, message_id, repo, number),
-        )
-        self.db.commit()
-
-    def count_threads(self) -> int:
-        r = self.db.execute("SELECT COUNT(*) c FROM items WHERE thread_id IS NOT NULL").fetchone()
-        return int(r["c"])
 
     def count_items(self, kind: Optional[str] = None, state: Optional[str] = None) -> int:
         q = "SELECT COUNT(*) c FROM items WHERE 1=1"
@@ -729,11 +713,6 @@ def build_embed(item: dict[str, Any]) -> discord.Embed:
     return e
 
 
-def thread_title(item: dict[str, Any]) -> str:
-    t = f"{short_repo(item['repo'])} #{item['number']} · {item['title']}"
-    return t[:100]
-
-
 def check_summary(runs: list[dict], combined_state: str) -> str:
     total = len(runs)
     if total == 0:
@@ -977,7 +956,7 @@ class PilotBot(discord.Client):
         self.store = Store(DB_PATH)
         self.gh = GitHub(GITHUB_TOKEN)
         self.guild: Optional[discord.Guild] = None
-        self.channels: dict[str, Any] = {}
+        self.channels: dict[str, Optional[discord.TextChannel]] = {}
         self.owner_id: Optional[int] = None
         self._ready_done = False
         self._poll_lock = asyncio.Lock()
@@ -1000,24 +979,9 @@ class PilotBot(discord.Client):
         log.info("Discord ready as %s", self.user)
         self._resolve_guild()
         await self._ensure_structure()
-        log.info("Channel structure ready; registering views and starting pollers")
-        try:
-            self._register_loaded_views()
-            asyncio.create_task(self._poll_loop())
-            asyncio.create_task(self._ci_loop())
-            await self._notify("✅ GitHub Pilot online — issue/PR polling and CI polling started.")
-        except Exception as e:
-            log.exception("on_ready setup failed")
-            await self._notify(f"❌ on_ready setup failed: {e!r}")
-
-    async def _notify(self, text: str) -> None:
-        ch = self.channels.get("activity")
-        if ch is None:
-            return
-        try:
-            await ch.send(text[:1900])
-        except Exception:
-            log.exception("notify failed")
+        self._register_loaded_views()
+        asyncio.create_task(self._poll_loop())
+        asyncio.create_task(self._ci_loop())
 
     async def close(self):
         try:
@@ -1040,9 +1004,9 @@ class PilotBot(discord.Client):
             log.error("Bot is not in any guild; invite it first")
             return
         self.channels["activity"] = await self._ensure_text_channel("bot-activity", "BOT", "GitHub Pilot status")
+        self.channels["issues"] = await self._ensure_text_channel("issues", "GITHUB", "GitHub issues — one card per issue; reply to a card to comment")
+        self.channels["pull-requests"] = await self._ensure_text_channel("pull-requests", "GITHUB", "GitHub pull requests — one card per PR with CI checks; reply to comment")
         self.channels["ci"] = await self._ensure_text_channel("ci-status", "GITHUB", "GitHub Actions workflow run results")
-        self.channels["issues"] = await self._ensure_forum("issues", "GitHub issues — one thread per issue")
-        self.channels["pull-requests"] = await self._ensure_forum("pull-requests", "GitHub pull requests — one thread per PR with CI checks")
         await self._ensure_rules_prompt()
 
     async def _ensure_rules_prompt(self):
@@ -1087,84 +1051,25 @@ class PilotBot(discord.Client):
             cat = discord.utils.get(g.categories, name=category_name)
             existing = await g.create_text_channel(name, category=cat, topic=topic)
         self.store.set_channel(name, existing.id)
-        log.info("Using text channel #%s (%s)", name, existing.id)
+        log.info("Using feed channel #%s (%s)", name, existing.id)
         return existing
 
-    async def _ensure_forum(self, name: str, topic: str) -> Optional[discord.ForumChannel]:
-        g = self.guild
-        assert g is not None
-        stored = self.store.get_channel(name)
-        ch = g.get_channel(stored) if stored else None
-        if not isinstance(ch, discord.ForumChannel):
-            existing = discord.utils.find(lambda c: c.name == name, g.channels)
-            if existing is not None and not isinstance(existing, discord.ForumChannel):
-                try:
-                    await existing.delete(reason="GitHub Pilot switched to forum layout")
-                    await asyncio.sleep(1.0)
-                except Exception:
-                    log.exception("could not delete old channel %s", name)
-                existing = None
-            if existing is None:
-                cat = discord.utils.get(g.categories, name="GITHUB")
-                existing = await g.create_forum(name=name, category=cat, topic=topic)
-            ch = existing
-        if not isinstance(ch, discord.ForumChannel):
-            return None
-        self.store.set_channel(name, ch.id)
-        wanted = ["Open", "Closed"] if name == "issues" else ["Open", "Draft", "Merged", "Closed"]
-        have = {t.name for t in ch.available_tags}
-        tags = list(ch.available_tags)
-        changed = False
-        for w in wanted:
-            if w not in have and len(tags) < 20:
-                tags.append(discord.ForumTag(name=w))
-                changed = True
-        if changed:
-            try:
-                await ch.edit(available_tags=tags)
-            except Exception:
-                log.exception("failed to create forum tags on %s", name)
-        log.info("Using forum #%s (%s)", name, ch.id)
-        return ch
-
-    def _forum_for(self, kind: str) -> Optional[discord.ForumChannel]:
-        ch = self.channels.get("pull-requests" if kind == "pr" else "issues")
-        return ch if isinstance(ch, discord.ForumChannel) else None
-
-    def _tags_for_state(self, forum: Optional[discord.ForumChannel], state: str) -> list[discord.ForumTag]:
-        if forum is None:
-            return []
-        name = {"open": "Open", "closed": "Closed", "merged": "Merged", "draft": "Draft"}.get(state, "Open")
-        return [t for t in forum.available_tags if t.name == name]
-
-    async def _get_thread(self, thread_id: int) -> Optional[discord.Thread]:
-        ch = self.get_channel(thread_id)
-        if isinstance(ch, discord.Thread):
-            return ch
-        if self.guild:
-            try:
-                ch = await self.guild.fetch_channel(thread_id)
-                if isinstance(ch, discord.Thread):
-                    return ch
-            except Exception:
-                return None
-        return None
+    def _feed_channel(self, kind: str) -> Optional[discord.TextChannel]:
+        return self.channels.get("pull-requests" if kind == "pr" else "issues")
 
     def _register_loaded_views(self):
-        for row in self.store.db.execute("SELECT repo,number,kind,state,url FROM items WHERE thread_id IS NOT NULL").fetchall():
+        for row in self.store.db.execute("SELECT repo,number,kind,state,url FROM items WHERE message_id IS NOT NULL").fetchall():
             view = ItemView(self, row["repo"], int(row["number"]), row["kind"] == "pr", row["state"], row["url"] or "")
             self.add_view(view)
 
     # ---- GitHub -> Discord (issues/PRs) ----
     async def _poll_loop(self):
-        log.info("Issue poll loop started")
         await asyncio.sleep(2)
         while not self.is_closed():
             try:
                 await self.poll_once()
-            except Exception as e:
+            except Exception:
                 log.exception("poll failed")
-                await self._notify(f"❌ Issue poll failed: {e!r}")
             await asyncio.sleep(POLL_INTERVAL)
 
     async def sync_repos(self) -> list[str]:
@@ -1183,34 +1088,25 @@ class PilotBot(discord.Client):
 
     async def poll_once(self, *, full_reimport: bool = False, sync_repos: bool = True) -> None:
         async with self._poll_lock:
-            log.info("poll_once start (sync_repos=%s)", sync_repos)
             if sync_repos or not self.store.all_known_repos():
                 await self.sync_repos()
             watched = self.store.watched_repos()
             watched_set = set(watched)
-            first_run = self.store.get_meta("last_poll") is None or full_reimport or self.store.count_threads() == 0
-            log.info("poll_once: %d watched repos, first_run=%s", len(watched), first_run)
+            first_run = self.store.get_meta("last_poll") is None or full_reimport
             if first_run:
                 count = 0
-                errs = 0
-                sample_err = ""
                 for repo in watched:
                     try:
                         items = await self.gh.list_repo_issues(repo, state="open")
                     except GitHubError as e:
+                        if e.status in (403, 404):
+                            continue
                         log.warning("list %s failed: %s", repo, e)
                         continue
                     for issue in items:
-                        try:
-                            await self.handle_issue_upsert(issue, repo)
-                            count += 1
-                        except Exception as e:
-                            errs += 1
-                            if not sample_err:
-                                sample_err = f"{repo}#{issue.get('number')}: {e!r}"
-                            log.exception("initial import failed for %s#%s", repo, issue.get("number"))
-                log.info("Initial import: %d open items across %d repos (%d errors)", count, len(watched), errs)
-                await self._notify(f"📥 Initial import: {count} items across {len(watched)} repos, {errs} errors." + (f" First error: {sample_err[:250]}" if sample_err else ""))
+                        await self.handle_issue_upsert(issue, repo)
+                        count += 1
+                log.info("Initial import: %d open items across %d repos", count, len(watched))
                 self.store.set_meta("last_poll", iso(datetime.now(timezone.utc)))
                 return
 
@@ -1263,7 +1159,7 @@ class PilotBot(discord.Client):
         norm = normalize_issue(issue, repo)
         existing = self.store.get_item(repo, norm["number"])
         kind = norm["kind"]
-        forum = self._forum_for(kind)
+        feed = self._feed_channel(kind)
         item = dict(norm)
         item["ci_status"] = ""
         item["head_ref"] = ""
@@ -1280,46 +1176,36 @@ class PilotBot(discord.Client):
             except Exception:
                 log.debug("PR details failed for %s#%s", repo, norm["number"], exc_info=True)
 
-        if existing is None or existing["thread_id"] is None:
-            if forum is None:
+        if existing is None or existing["message_id"] is None:
+            if feed is None:
                 self.store.upsert_item(item)
                 return
             try:
-                created = await forum.create_thread(
-                    name=thread_title(norm),
+                msg = await feed.send(
                     content=self._ping_prefix() + f"New {kind} in **{repo}**: [#{norm['number']} {norm['title']}]({norm['url']})",
                     embed=build_embed(item),
-                    applied_tags=self._tags_for_state(forum, norm["state"]),
                     view=ItemView(self, repo, norm["number"], kind == "pr", norm["state"], norm["url"]),
                 )
-                item["thread_id"] = created.thread.id
-                item["message_id"] = created.message.id
+                item["message_id"] = msg.id
                 self.store.upsert_item(item)
-                log.info("Created thread for %s#%s", repo, norm["number"])
+                log.info("Posted card for %s#%s", repo, norm["number"])
             except Exception:
-                log.exception("create thread failed for %s#%s", repo, norm["number"])
+                log.exception("post card failed for %s#%s", repo, norm["number"])
                 self.store.upsert_item(item)
         else:
             self.store.upsert_item(item)
-            await self._update_card(repo, norm["number"], int(existing["thread_id"]), item, old_state=existing["state"])
+            await self._update_card(repo, norm["number"], int(existing["message_id"]), item, old_state=existing["state"])
 
-    async def _update_card(self, repo: str, number: int, thread_id: int, item: dict, old_state: Optional[str] = None) -> None:
-        thread = await self._get_thread(thread_id)
-        if thread is None:
+    async def _update_card(self, repo: str, number: int, message_id: int, item: dict, old_state: Optional[str] = None) -> None:
+        feed = self._feed_channel(item["kind"])
+        if feed is None:
             return
-        forum = thread.parent if isinstance(thread.parent, discord.ForumChannel) else self._forum_for(item["kind"])
-        tags = self._tags_for_state(forum, item["state"])
         try:
-            msg = await thread.fetch_message(int(item["message_id"])) if item.get("message_id") else None
-            if msg is None:
-                row = self.store.get_item(repo, number)
-                if row and row["message_id"]:
-                    msg = await thread.fetch_message(int(row["message_id"]))
-            if msg is not None:
-                await msg.edit(
-                    embed=build_embed(item),
-                    view=ItemView(self, repo, number, item["kind"] == "pr", item["state"], item["url"]),
-                )
+            msg = await feed.fetch_message(message_id)
+            await msg.edit(
+                embed=build_embed(item),
+                view=ItemView(self, repo, number, item["kind"] == "pr", item["state"], item["url"]),
+            )
             if old_state and old_state != item["state"]:
                 text = {
                     "closed": f"🔴 **Closed** by @{item.get('author') or 'someone'}",
@@ -1327,40 +1213,28 @@ class PilotBot(discord.Client):
                     "open": "🟢 **Reopened**",
                     "draft": "⚪ **Marked as draft**",
                 }.get(item["state"], f"State changed: {old_state} → {item['state']}")
-                if thread.archived:
-                    await thread.edit(archived=False)
-                await thread.send(text)
-            is_closed = item["state"] in ("closed", "merged")
-            if is_closed:
-                try:
-                    await thread.edit(archived=True, locked=True, applied_tags=tags)
-                except Exception:
-                    log.debug("archive failed for thread %s", thread_id)
-            else:
-                if thread.archived or thread.locked:
-                    await thread.edit(archived=False, locked=False, applied_tags=tags)
-                elif tags:
-                    await thread.edit(applied_tags=tags)
+                await msg.reply(text, mention_author=False)
         except discord.NotFound:
             pass
         except Exception:
             log.exception("_update_card failed %s#%s", repo, number)
 
-    async def _send_in_thread(self, repo: str, number: int, content: str, embed: Optional[discord.Embed] = None) -> Optional[int]:
+    async def _reply_to_card(self, repo: str, number: int, kind: str, content: str, embed: Optional[discord.Embed] = None) -> Optional[int]:
+        feed = self._feed_channel(kind)
         row = self.store.get_item(repo, number)
-        if row is None or not row["thread_id"]:
-            return None
-        thread = await self._get_thread(int(row["thread_id"]))
-        if thread is None:
+        if feed is None or row is None or not row["message_id"]:
             return None
         try:
-            if thread.archived:
-                await thread.edit(archived=False)
-            msg = await thread.send(content, embed=embed)
+            card = await feed.fetch_message(int(row["message_id"]))
+            msg = await card.reply(content, embed=embed, mention_author=False)
             return msg.id
         except Exception:
-            log.exception("send in thread failed %s#%s", repo, number)
-            return None
+            log.exception("reply to card failed %s#%s", repo, number)
+            try:
+                msg = await feed.send(content, embed=embed)
+                return msg.id
+            except Exception:
+                return None
 
     async def mirror_comments(self, repo: str, number: int, since_iso: str) -> None:
         row = self.store.get_item(repo, number)
@@ -1380,7 +1254,7 @@ class PilotBot(discord.Client):
             embed = discord.Embed(description=body or "_empty comment_", color=discord.Color.blurple(), timestamp=datetime.now(timezone.utc))
             embed.set_author(name=f"@{author} commented on GitHub", url=c.get("html_url"))
             prefix = self._ping_prefix() if author != self.gh.login else ""
-            msg_id = await self._send_in_thread(repo, number, prefix + f"💬 **@{author}** commented on [{repo}#{number}]({c.get('html_url')})", embed)
+            msg_id = await self._reply_to_card(repo, number, row["kind"], prefix + f"💬 **@{author}** commented on [{repo}#{number}]({c.get('html_url')})", embed)
             self.store.add_comment(repo, number, cid, author, msg_id)
 
     async def mirror_reviews(self, repo: str, number: int) -> None:
@@ -1409,7 +1283,7 @@ class PilotBot(discord.Client):
             }.get(state, state)
             embed = discord.Embed(description=body[:1800] if body else f"_{label}_", color=discord.Color.teal())
             embed.set_author(name=f"@{author} {label} on GitHub", url=r.get("html_url"))
-            msg_id = await self._send_in_thread(repo, number, self._ping_prefix() + f"👀 **@{author}** {label} [PR #{number}]({r.get('html_url')})", embed)
+            msg_id = await self._reply_to_card(repo, number, row["kind"], self._ping_prefix() + f"👀 **@{author}** {label} [PR #{number}]({r.get('html_url')})", embed)
             self.store.add_review(repo, number, rid, author, msg_id)
 
     async def refresh_item(self, repo: str, number: int) -> None:
@@ -1427,7 +1301,7 @@ class PilotBot(discord.Client):
         body = (c.get("body") or "").strip()
         embed = discord.Embed(description=body[:1800] or "_empty comment_", color=discord.Color.blurple(), timestamp=datetime.now(timezone.utc))
         embed.set_author(name=f"@{author} commented (via Discord)", url=c.get("html_url"))
-        return await self._send_in_thread(repo, number, f"💬 **@{author}** commented on [{repo}#{number}]({c.get('html_url')})", embed)
+        return await self._reply_to_card(repo, number, row["kind"], f"💬 **@{author}** commented on [{repo}#{number}]({c.get('html_url')})", embed)
 
     def _ping_prefix(self) -> str:
         if self.owner_id and (ENV.get("PING_ON_EVENTS") or "true").lower() != "false":
@@ -1442,9 +1316,8 @@ class PilotBot(discord.Client):
             try:
                 await self.poll_ci(first=first)
                 first = False
-            except Exception as e:
+            except Exception:
                 log.exception("CI poll failed")
-                await self._notify(f"❌ CI poll failed: {e!r}")
             await asyncio.sleep(CI_POLL_INTERVAL)
 
     async def poll_ci(self, *, first: bool = False, sync_repos: bool = False) -> None:
@@ -1581,14 +1454,21 @@ class PilotBot(discord.Client):
     async def on_message(self, message: discord.Message):
         if message.author.bot or message.webhook_id:
             return
-        # replies inside an issue/PR forum thread -> GitHub comment
-        if not isinstance(message.channel, discord.Thread):
+        # reply to a card message in #issues / #pull-requests -> GitHub comment
+        if not message.reference or not message.reference.message_id:
             return
-        thread = message.channel
-        forum_ids = {c.id for c in (self.channels.get("issues"), self.channels.get("pull-requests")) if c is not None}
-        if thread.parent_id not in forum_ids:
+        feed_ids = {c.id for c in (self.channels.get("issues"), self.channels.get("pull-requests")) if c is not None}
+        if message.channel.id not in feed_ids:
             return
-        row = self.store.get_item_by_thread(thread.id)
+        try:
+            ref = message.reference.resolved
+            if ref is None:
+                ref = await message.channel.fetch_message(message.reference.message_id)
+        except Exception:
+            return
+        if ref.author.id != self.user.id:
+            return
+        row = self.store.get_item_by_message(ref.id)
         if row is None:
             return
         repo, number = row["repo"], int(row["number"])

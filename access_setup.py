@@ -154,7 +154,7 @@ async def main():
     # Category default overwrites (Member gets text+voice basic access, no admin)
     cat_member = MEMBER_PERMS
     for cname, cat in cats.items():
-        if cname in ("COMMUNITY", "GITHUB", "BOT"):
+        if cname in ("COMMUNITY", "GITHUB", "BOT", "STUDY"):
             await api.req("PATCH", f"/channels/{cat['id']}", {"permission_overwrites": gate(cat_member, MOD_TEXT | P(connect=True, speak=True, stream=True), BOT_TEXT)})
             print("category gated:", cname)
 
@@ -183,7 +183,7 @@ async def main():
         def parent_name(c):
             return next((n for n, cat in cats.items() if cat["id"] == c.get("parent_id")), None)
 
-        READONLY_NAMES = {"releases", "ci-status", "bot-activity"}
+        READONLY_NAMES = {"releases", "ci-status", "bot-activity", "study-reminders"}
         for c in channels:
             if c["type"] == 4:
                 continue
@@ -194,7 +194,7 @@ async def main():
                     await api.req("PATCH", f"/channels/{c['id']}", {"permission_overwrites": readonly_gate()})
                     print("welcome set read-only")
                 continue
-            if pn not in ("COMMUNITY", "GITHUB", "BOT"):
+            if pn not in ("COMMUNITY", "GITHUB", "BOT", "STUDY"):
                 continue
             if c["type"] == 2:
                 await api.req("PATCH", f"/channels/{c['id']}", {"permission_overwrites": voice_gate()})

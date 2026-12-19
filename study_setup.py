@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Idempotent setup for the STUDY section + new server icon.
 
-Creates the STUDY category (Member-gated) with:
-  * #notes           - text channel for study notes (/note command + messages)
-  * #study-reminders - read-only for members; bot posts the daily reminder there
-  * Study Room       - voice channel for studying together
+Creates the private STUDY category (visible only to the server owner/Admin + bot):
+  * #notes           - private (owner only) study notes channel
+  * #study-reminders - private (owner only) daily reminder channel
+  * Study Room       - private (owner only) voice channel for studying
 Also uploads the new server icon (assets/server-icon.png).
 """
 from __future__ import annotations
@@ -96,26 +96,34 @@ async def main():
     bot_role = next((r for r in roles if r.get("managed") and r["name"] == "GitHub Pilot"), by_name.get("GitHub Pilot"))
     print("roles ok:", member["id"], mod["id"], bot_role["id"] if bot_role else None)
 
-    def gate(allow_member, allow_mod, allow_bot):
-        return [
+    admin = by_name.get("Admin")
+    owner_allow = P(
+        view_channel=True, send_messages=True, send_messages_in_threads=True,
+        embed_links=True, attach_files=True, read_message_history=True,
+        add_reactions=True, use_external_emojis=True, use_application_commands=True,
+        connect=True, speak=True, stream=True, use_voice_activation=True,
+        manage_channels=True, manage_messages=True, manage_threads=True,
+    )
+
+    def owner_only_gate(allow_bot, owner_perms=None):
+        """STUDY is visible to the server owner/Admin and the bot only."""
+        perms = owner_perms or owner_allow
+        ow = [
             ov(EVERYONE, deny=P(view_channel=True)),
-            ov(member["id"], allow=allow_member),
-            ov(mod["id"], allow=allow_mod),
+            ov(member["id"], deny=P(view_channel=True)),
+            ov(mod["id"], deny=P(view_channel=True)),
             ov(bot_role["id"], allow=allow_bot),
-            ov(OWNER_ID, type_=1, allow=allow_member),
+            ov(OWNER_ID, type_=1, allow=perms),
         ]
+        if admin:
+            ow.append(ov(admin["id"], allow=perms))
+        return ow
 
-    def readonly_gate():
-        return [
-            ov(EVERYONE, deny=P(view_channel=True) | READONLY_DENY),
-            ov(member["id"], allow=MEMBER_READ),
-            ov(mod["id"], allow=MOD_READ),
-            ov(bot_role["id"], allow=MOD_READ | P(send_messages=True, send_messages_in_threads=True)),
-            ov(OWNER_ID, type_=1, allow=MEMBER_READ),
-        ]
+    def owner_text_gate():
+        return owner_only_gate(BOT_TEXT, owner_allow)
 
-    def voice_gate():
-        return gate(MEMBER_VOICE, MOD_VOICE, BOT_VOICE)
+    def owner_voice_gate():
+        return owner_only_gate(BOT_VOICE, owner_allow)
 
     channels = await api.req("GET", f"/guilds/{GUILD_ID}/channels")
     cats = {c["name"]: c for c in channels if c["type"] == 4}
@@ -126,7 +134,7 @@ async def main():
         "name": "STUDY",
         "type": 4,
         "position": 5,
-        "permission_overwrites": gate(MEMBER_PERMS, MOD_TEXT | P(connect=True, speak=True, stream=True), BOT_TEXT),
+        "permission_overwrites": owner_text_gate(),
     }
     if cat:
         cat = await api.req("PATCH", f"/channels/{cat['id']}", cat_body)
@@ -151,9 +159,9 @@ async def main():
         await asyncio.sleep(0.5)
         return r
 
-    c_notes = await ensure_channel("notes", 0, {"topic": "Study notes — type here or use /note to save a formatted note"}, gate(MEMBER_TEXT, MOD_TEXT, BOT_TEXT), 0)
-    c_rem = await ensure_channel("study-reminders", 0, {"topic": "Daily study reminders — use /reminder <HH:MM> <message>"}, readonly_gate(), 1)
-    c_voice = await ensure_channel("Study Room", 2, {"user_limit": 10}, voice_gate(), 2)
+    c_notes = await ensure_channel("notes", 0, {"topic": "Study notes — type here or use /note to save a formatted note"}, owner_text_gate(), 0)
+    c_rem = await ensure_channel("study-reminders", 0, {"topic": "Daily study reminders — use /reminder <HH:MM> <message>"}, owner_text_gate(), 1)
+    c_voice = await ensure_channel("Study Room", 2, {"user_limit": 10}, owner_voice_gate(), 2)
 
     # 2) starter messages
     async def post_once(ch, embed: discord.Embed, pin=False):

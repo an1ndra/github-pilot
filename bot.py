@@ -1342,8 +1342,9 @@ class PilotBot(discord.Client):
                     status = run.get("status") or ""
                     conclusion = run.get("conclusion") or ""
                     if first:
+                        previously_known = prev is not None
                         self.store.upsert_run(repo, run)
-                        if status == "completed" and run.get("updated_at"):
+                        if not previously_known and status == "completed" and run.get("updated_at"):
                             try:
                                 updated = datetime.strptime(run["updated_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
                                 if updated >= datetime.now(timezone.utc) - timedelta(hours=24):

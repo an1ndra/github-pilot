@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """GitHub Pilot - Discord bot that mirrors and manages GitHub issues / PRs.
 
-Features:
-  * Polls GitHub for issues & PRs across all your repos (or a watched subset)
-  * Creates a forum post (thread) per issue in #issues and per PR in #pull-requests
-  * Mirrors new GitHub comments/reviews into the thread
-  * Replying in a thread posts the reply as a GitHub comment
-  * Slash commands + buttons to comment, close/reopen, label, assign, review, merge
+Layout (feed mode):
+  * #issues        - text channel, one card message per GitHub issue
+  * #pull-requests - text channel, one card message per GitHub PR (with CI checks)
+  * #ci-status     - text channel, GitHub Actions workflow run results
+  * #bot-activity  - status channel
+
+Reply to a card message (Discord reply) or use the Comment button to post a
+GitHub comment. GitHub comments/reviews are posted as Discord replies to the
+card. Buttons and slash commands close/reopen, label, assign, review, merge.
 """
 from __future__ import annotations
 
@@ -16,11 +19,9 @@ import logging
 import os
 import re
 import sqlite3
-import time
-import traceback
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Optional
 
 import aiohttp
 import discord
@@ -45,8 +46,7 @@ def load_env(path: Path) -> dict[str, str]:
         if not line or line.startswith("#") or "=" not in line:
             continue
         k, v = line.split("=", 1)
-        v = v.strip().strip('"').strip("'")
-        out[k.strip()] = v
+        out[k.strip()] = v.strip().strip('"').strip("'")
     return out
 
 
@@ -55,7 +55,9 @@ DISCORD_TOKEN = ENV.get("DISCORD_TOKEN") or os.environ.get("DISCORD_TOKEN", "")
 GITHUB_TOKEN = ENV.get("GITHUB_TOKEN") or os.environ.get("GITHUB_TOKEN", "")
 GUILD_ID = int(ENV.get("GUILD_ID") or os.environ.get("GUILD_ID") or "0")
 POLL_INTERVAL = int(ENV.get("POLL_INTERVAL") or "60")
+CI_POLL_INTERVAL = int(ENV.get("CI_POLL_INTERVAL") or "90")
 WATCH_ALL_DEFAULT = (ENV.get("WATCH_ALL_DEFAULT") or "true").lower() != "false"
+FEED_LAYOUT = "feed-v2"
 
 
 # --------------------------------------------------------------------------- #
@@ -94,6 +96,9 @@ class Store:
                 gh_updated_at TEXT,
                 labels TEXT DEFAULT '[]',
                 assignees TEXT DEFAULT '[]',
+                ci_status TEXT DEFAULT '',
+                head_ref TEXT DEFAULT '',
+                head_sha TEXT DEFAULT '',
                 PRIMARY KEY (repo, number)
             );
             CREATE TABLE IF NOT EXISTS comments (
@@ -112,10 +117,36 @@ class Store:
                 discord_msg_id INTEGER,
                 PRIMARY KEY (repo, gh_review_id)
             );
+            CREATE TABLE IF NOT EXISTS workflow_runs (
+                repo TEXT NOT NULL,
+                run_id INTEGER NOT NULL,
+                workflow_name TEXT,
+                title TEXT,
+                status TEXT,
+                conclusion TEXT,
+                url TEXT,
+                head_branch TEXT,
+                head_sha TEXT,
+                event TEXT,
+                actor TEXT,
+                updated_at TEXT,
+                posted_msg_id INTEGER,
+                PRIMARY KEY (repo, run_id)
+            );
             """
         )
+        # migrate older items table
+        cols = {r["name"] for r in self.db.execute("PRAGMA table_info(items)")}
+        for col, ddl in (
+            ("ci_status", "TEXT DEFAULT ''"),
+            ("head_ref", "TEXT DEFAULT ''"),
+            ("head_sha", "TEXT DEFAULT ''"),
+        ):
+            if col not in cols:
+                self.db.execute(f"ALTER TABLE items ADD COLUMN {col} {ddl}")
         self.db.commit()
 
+    # ---- meta ----
     def get_meta(self, key: str, default: Optional[str] = None) -> Optional[str]:
         r = self.db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
         return r["value"] if r else default
@@ -127,7 +158,18 @@ class Store:
         )
         self.db.commit()
 
-    # channels
+    def migrate_layout(self) -> None:
+        if self.get_meta("feed_layout") == FEED_LAYOUT:
+            return
+        # old forum-thread state is incompatible with the feed layout
+        for t in ("items", "comments", "reviews", "workflow_runs"):
+            self.db.execute(f"DELETE FROM {t}")
+        self.db.execute("DELETE FROM channels WHERE name IN ('issues','pull-requests','ci')")
+        self.db.execute("DELETE FROM meta WHERE key IN ('last_poll','ci_last_poll')")
+        self.set_meta("feed_layout", FEED_LAYOUT)
+        self.db.commit()
+
+    # ---- channels ----
     def get_channel(self, name: str) -> Optional[int]:
         r = self.db.execute("SELECT channel_id FROM channels WHERE name=?", (name,)).fetchone()
         return r["channel_id"] if r else None
@@ -139,7 +181,11 @@ class Store:
         )
         self.db.commit()
 
-    # repos
+    def del_channel(self, name: str) -> None:
+        self.db.execute("DELETE FROM channels WHERE name=?", (name,))
+        self.db.commit()
+
+    # ---- repos ----
     def replace_repos(self, rows: list[dict[str, Any]]) -> None:
         cur = self.db.cursor()
         cur.execute("DELETE FROM repos")
@@ -180,23 +226,25 @@ class Store:
         )
         self.db.commit()
 
-    # items
+    # ---- items ----
     def get_item(self, repo: str, number: int) -> Optional[sqlite3.Row]:
         return self.db.execute("SELECT * FROM items WHERE repo=? AND number=?", (repo, number)).fetchone()
 
-    def get_item_by_thread(self, thread_id: int) -> Optional[sqlite3.Row]:
-        return self.db.execute("SELECT * FROM items WHERE thread_id=?", (thread_id,)).fetchone()
+    def get_item_by_message(self, message_id: int) -> Optional[sqlite3.Row]:
+        return self.db.execute("SELECT * FROM items WHERE message_id=?", (message_id,)).fetchone()
 
     def upsert_item(self, item: dict[str, Any]) -> None:
         self.db.execute(
             """
-            INSERT INTO items(repo,number,kind,title,state,url,author,thread_id,message_id,gh_updated_at,labels,assignees)
-            VALUES(:repo,:number,:kind,:title,:state,:url,:author,:thread_id,:message_id,:gh_updated_at,:labels,:assignees)
+            INSERT INTO items(repo,number,kind,title,state,url,author,message_id,gh_updated_at,labels,assignees,ci_status,head_ref,head_sha)
+            VALUES(:repo,:number,:kind,:title,:state,:url,:author,:message_id,:gh_updated_at,:labels,:assignees,:ci_status,:head_ref,:head_sha)
             ON CONFLICT(repo,number) DO UPDATE SET
               kind=excluded.kind, title=excluded.title, state=excluded.state, url=excluded.url,
               author=excluded.author, gh_updated_at=excluded.gh_updated_at,
               labels=excluded.labels, assignees=excluded.assignees,
-              thread_id=COALESCE(excluded.thread_id, items.thread_id),
+              ci_status=COALESCE(NULLIF(excluded.ci_status,''), items.ci_status),
+              head_ref=COALESCE(NULLIF(excluded.head_ref,''), items.head_ref),
+              head_sha=COALESCE(NULLIF(excluded.head_sha,''), items.head_sha),
               message_id=COALESCE(excluded.message_id, items.message_id)
             """,
             {
@@ -207,19 +255,21 @@ class Store:
                 "state": item["state"],
                 "url": item.get("url") or "",
                 "author": item.get("author") or "",
-                "thread_id": item.get("thread_id"),
                 "message_id": item.get("message_id"),
                 "gh_updated_at": item.get("gh_updated_at") or "",
                 "labels": json.dumps(item.get("labels") or []),
                 "assignees": json.dumps(item.get("assignees") or []),
+                "ci_status": item.get("ci_status") or "",
+                "head_ref": item.get("head_ref") or "",
+                "head_sha": item.get("head_sha") or "",
             },
         )
         self.db.commit()
 
-    def set_item_thread(self, repo: str, number: int, thread_id: int, message_id: int) -> None:
+    def set_item_message(self, repo: str, number: int, message_id: int) -> None:
         self.db.execute(
-            "UPDATE items SET thread_id=?, message_id=? WHERE repo=? AND number=?",
-            (thread_id, message_id, repo, number),
+            "UPDATE items SET message_id=? WHERE repo=? AND number=?",
+            (message_id, repo, number),
         )
         self.db.commit()
 
@@ -250,19 +300,21 @@ class Store:
         args.append(limit)
         return self.db.execute(q, args).fetchall()
 
-    def item_labels(self, row: sqlite3.Row) -> list[str]:
+    @staticmethod
+    def item_labels(row: sqlite3.Row) -> list[str]:
         try:
             return json.loads(row["labels"] or "[]")
         except Exception:
             return []
 
-    def item_assignees(self, row: sqlite3.Row) -> list[str]:
+    @staticmethod
+    def item_assignees(row: sqlite3.Row) -> list[str]:
         try:
             return json.loads(row["assignees"] or "[]")
         except Exception:
             return []
 
-    # comments / reviews dedup
+    # ---- comments / reviews dedup ----
     def has_comment(self, repo: str, gh_comment_id: int) -> bool:
         r = self.db.execute(
             "SELECT 1 FROM comments WHERE repo=? AND gh_comment_id=?", (repo, gh_comment_id)
@@ -288,6 +340,66 @@ class Store:
             (repo, number, gh_review_id, author, discord_msg_id),
         )
         self.db.commit()
+
+    # ---- workflow runs ----
+    def get_run(self, repo: str, run_id: int) -> Optional[sqlite3.Row]:
+        return self.db.execute(
+            "SELECT * FROM workflow_runs WHERE repo=? AND run_id=?", (repo, run_id)
+        ).fetchone()
+
+    def upsert_run(self, repo: str, run: dict, posted_msg_id: Optional[int] = None) -> None:
+        self.db.execute(
+            """
+            INSERT INTO workflow_runs(repo,run_id,workflow_name,title,status,conclusion,url,head_branch,head_sha,event,actor,updated_at,posted_msg_id)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(repo,run_id) DO UPDATE SET
+              workflow_name=excluded.workflow_name, title=excluded.title, status=excluded.status,
+              conclusion=excluded.conclusion, url=excluded.url, head_branch=excluded.head_branch,
+              head_sha=excluded.head_sha, event=excluded.event, actor=excluded.actor,
+              updated_at=excluded.updated_at,
+              posted_msg_id=COALESCE(excluded.posted_msg_id, workflow_runs.posted_msg_id)
+            """,
+            (
+                repo,
+                int(run["id"]),
+                run.get("name") or run.get("display_title") or "workflow",
+                run.get("display_title") or run.get("name") or "",
+                run.get("status") or "",
+                run.get("conclusion") or "",
+                run.get("html_url") or "",
+                run.get("head_branch") or "",
+                run.get("head_sha") or "",
+                run.get("event") or "",
+                (run.get("actor") or {}).get("login", "") if isinstance(run.get("actor"), dict) else "",
+                run.get("updated_at") or "",
+                posted_msg_id,
+            ),
+        )
+        self.db.commit()
+
+    def set_run_message(self, repo: str, run_id: int, message_id: int) -> None:
+        self.db.execute(
+            "UPDATE workflow_runs SET posted_msg_id=? WHERE repo=? AND run_id=?",
+            (message_id, repo, run_id),
+        )
+        self.db.commit()
+
+    def list_runs(self, repo: Optional[str], limit: int = 15) -> list[sqlite3.Row]:
+        if repo:
+            rows = self.db.execute(
+                "SELECT * FROM workflow_runs WHERE repo=? ORDER BY updated_at DESC LIMIT ?", (repo, limit)
+            ).fetchall()
+        else:
+            rows = self.db.execute(
+                "SELECT * FROM workflow_runs ORDER BY updated_at DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return rows
+
+    def open_prs_for_branch(self, repo: str, branch: str) -> list[sqlite3.Row]:
+        return self.db.execute(
+            "SELECT * FROM items WHERE repo=? AND kind='pr' AND state IN ('open','draft') AND head_ref=?",
+            (repo, branch),
+        ).fetchall()
 
 
 # --------------------------------------------------------------------------- #
@@ -332,15 +444,13 @@ class GitHub:
         *,
         params: Optional[dict[str, Any]] = None,
         json_body: Optional[dict[str, Any]] = None,
-        raw: bool = False,
         ok: tuple[int, ...] = (200, 201, 204),
     ) -> Any:
         assert self.session is not None
         url = path if path.startswith("http") else self.BASE + path
         async with self.session.request(method, url, params=params, json=json_body) as resp:
-            if resp.status == 204:
-                if resp.status in ok:
-                    return None
+            if resp.status == 204 and resp.status in ok:
+                return None
             text = await resp.text()
             try:
                 data = json.loads(text) if text else None
@@ -394,7 +504,6 @@ class GitHub:
         return await self.paginate(f"/repos/{repo}/issues", p, max_pages=5)
 
     async def list_user_issues_since(self, since_iso: str) -> list[dict]:
-        """Issues + PRs across every repo the user can see, updated since ISO time."""
         return await self.paginate(
             "/issues",
             {"filter": "all", "state": "all", "since": since_iso, "sort": "updated", "direction": "desc"},
@@ -413,8 +522,7 @@ class GitHub:
         return await self.request("PATCH", f"/repos/{repo}/issues/{number}", json_body=fields)
 
     async def set_state(self, repo: str, number: int, state: str, **fields: Any) -> dict:
-        body = {"state": state, **fields}
-        return await self.request("PATCH", f"/repos/{repo}/issues/{number}", json_body=body)
+        return await self.request("PATCH", f"/repos/{repo}/issues/{number}", json_body={"state": state, **fields})
 
     async def add_labels(self, repo: str, number: int, labels: list[str]) -> list:
         return await self.request("POST", f"/repos/{repo}/issues/{number}/labels", json_body={"labels": labels})
@@ -446,6 +554,54 @@ class GitHub:
     async def update_pr(self, repo: str, number: int, **fields: Any) -> dict:
         return await self.request("PATCH", f"/repos/{repo}/pulls/{number}", json_body=fields)
 
+    # ---- checks / actions ----
+    async def commit_checks(self, repo: str, sha: str) -> tuple[list[dict], str]:
+        runs: list[dict] = []
+        combined_state = ""
+        if not sha:
+            return runs, combined_state
+        try:
+            data = await self.request("GET", f"/repos/{repo}/commits/{sha}/check-runs", params={"per_page": 100})
+            if isinstance(data, dict):
+                runs = data.get("check_runs", []) or []
+        except GitHubError:
+            pass
+        try:
+            st = await self.request("GET", f"/repos/{repo}/commits/{sha}/status")
+            if isinstance(st, dict):
+                combined_state = st.get("state") or ""
+                for s in st.get("statuses", []) or []:
+                    runs.append({
+                        "name": s.get("context"),
+                        "status": "completed",
+                        "conclusion": "success" if s.get("state") == "success" else ("failure" if s.get("state") in ("failure", "error") else "pending" if s.get("state") != "success" else s.get("state")),
+                    })
+        except GitHubError:
+            pass
+        return runs, combined_state
+
+    async def workflow_runs(self, repo: str, per_page: int = 15) -> list[dict]:
+        data = await self.request("GET", f"/repos/{repo}/actions/runs", params={"per_page": per_page})
+        return (data.get("workflow_runs") or []) if isinstance(data, dict) else []
+
+    async def run_detail(self, repo: str, run_id: int) -> dict:
+        return await self.request("GET", f"/repos/{repo}/actions/runs/{run_id}")
+
+    async def run_jobs(self, repo: str, run_id: int) -> list[dict]:
+        data = await self.request("GET", f"/repos/{repo}/actions/runs/{run_id}/jobs", params={"per_page": 100})
+        return (data.get("jobs") or []) if isinstance(data, dict) else []
+
+    async def list_workflows(self, repo: str) -> list[dict]:
+        data = await self.request("GET", f"/repos/{repo}/actions/workflows", params={"per_page": 100})
+        return (data.get("workflows") or []) if isinstance(data, dict) else []
+
+    async def rerun(self, repo: str, run_id: int, failed_only: bool = False) -> None:
+        endpoint = "rerun-failed-jobs" if failed_only else "rerun"
+        await self.request("POST", f"/repos/{repo}/actions/runs/{run_id}/{endpoint}", ok=(200, 201, 204))
+
+    async def cancel_run(self, repo: str, run_id: int) -> None:
+        await self.request("POST", f"/repos/{repo}/actions/runs/{run_id}/cancel", ok=(200, 202, 204))
+
     async def search_issues(self, q: str, limit: int = 10) -> list[dict]:
         data = await self.request(
             "GET", "/search/issues", params={"q": q, "per_page": limit, "sort": "updated", "order": "desc"}
@@ -464,7 +620,7 @@ def item_state(issue: dict) -> str:
     st = issue.get("state", "open")
     if st == "open" and "pull_request" in issue and issue.get("draft"):
         return "draft"
-    if st == "closed" and "pull_request" in issue and issue.get("pull_request", {}).get("merged_at"):
+    if st == "closed" and "pull_request" in issue and (issue.get("pull_request") or {}).get("merged_at"):
         return "merged"
     return st
 
@@ -517,12 +673,7 @@ def normalize_issue(issue: dict, repo: Optional[str] = None) -> dict[str, Any]:
 
 
 def state_emoji(state: str) -> str:
-    return {
-        "open": "🟢",
-        "closed": "🔴",
-        "merged": "🟣",
-        "draft": "⚪",
-    }.get(state, "⚪")
+    return {"open": "🟢", "closed": "🔴", "merged": "🟣", "draft": "⚪"}.get(state, "⚪")
 
 
 def state_color(state: str) -> discord.Color:
@@ -549,6 +700,9 @@ def build_embed(item: dict[str, Any]) -> discord.Embed:
     e.add_field(name="Repository", value=f"[{item['repo']}](https://github.com/{item['repo']})", inline=True)
     e.add_field(name="State", value=f"{state_emoji(item['state'])} {item['state']}", inline=True)
     e.add_field(name="Author", value=f"@{item.get('author') or 'unknown'}", inline=True)
+    if kind == "pr":
+        checks = item.get("ci_status") or "— no checks"
+        e.add_field(name="Checks", value=checks, inline=False)
     if item.get("labels"):
         e.add_field(name="Labels", value=", ".join(f"`{l}`" for l in item["labels"])[:1000], inline=False)
     if item.get("assignees"):
@@ -559,9 +713,45 @@ def build_embed(item: dict[str, Any]) -> discord.Embed:
     return e
 
 
-def thread_title(item: dict[str, Any]) -> str:
-    t = f"{short_repo(item['repo'])} #{item['number']} · {item['title']}"
-    return t[:100]
+def check_summary(runs: list[dict], combined_state: str) -> str:
+    total = len(runs)
+    if total == 0:
+        return "— no checks"
+    failed = pending = passed = 0
+    for r in runs:
+        status = (r.get("status") or "").lower()
+        conclusion = (r.get("conclusion") or "").lower()
+        if status in ("in_progress", "queued", "waiting", "requested", "pending"):
+            pending += 1
+        elif status != "completed":
+            pending += 1
+        elif conclusion in ("success", "neutral", "skipped"):
+            passed += 1
+        else:
+            failed += 1
+    if combined_state in ("failure", "error") and failed == 0:
+        failed += 1
+    if combined_state == "pending" and pending == 0 and total == 0:
+        pending += 1
+    if failed:
+        return f"❌ {failed} failed · {passed} passed" + (f" · {pending} pending" if pending else "")
+    if pending:
+        return f"⏳ {pending} pending · {passed} passed"
+    return f"✅ {passed} passed"
+
+
+def run_conclusion_label(conclusion: str) -> tuple[str, discord.Color]:
+    return {
+        "success": ("✅ success", discord.Color.green()),
+        "failure": ("❌ failure", discord.Color.red()),
+        "timed_out": ("⏱️ timed out", discord.Color.red()),
+        "cancelled": ("🚫 cancelled", discord.Color.greyple()),
+        "skipped": ("⏭️ skipped", discord.Color.light_grey()),
+        "neutral": ("➖ neutral", discord.Color.light_grey()),
+        "action_required": ("⚠️ action required", discord.Color.orange()),
+        "startup_failure": ("💥 startup failure", discord.Color.red()),
+        "stale": ("🕸️ stale", discord.Color.light_grey()),
+    }.get(conclusion or "", (f"⏳ {conclusion or 'running'}", discord.Color.blurple()))
 
 
 # --------------------------------------------------------------------------- #
@@ -586,7 +776,7 @@ class CommentModal(discord.ui.Modal):
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
             c = await self.pilot.gh.create_comment(self.repo, self.number, str(self.text.value))
-            msg_id = await self.pilot.announce_own_comment(self.repo, self.number, self.repo, c)
+            msg_id = await self.pilot.announce_own_comment(self.repo, self.number, c)
             self.pilot.store.add_comment(self.repo, self.number, c["id"], self.pilot.gh.login, msg_id)
             await interaction.followup.send(f"✅ Comment posted to {self.repo}#{self.number}.", ephemeral=True)
         except Exception as e:
@@ -734,22 +924,19 @@ class PilotBot(discord.Client):
         self.store = Store(DB_PATH)
         self.gh = GitHub(GITHUB_TOKEN)
         self.guild: Optional[discord.Guild] = None
-        self.issues_forum: Optional[discord.ForumChannel] = None
-        self.prs_forum: Optional[discord.ForumChannel] = None
-        self.activity_channel: Optional[discord.TextChannel] = None
+        self.channels: dict[str, Optional[discord.TextChannel]] = {}
         self.owner_id: Optional[int] = None
         self._ready_done = False
         self._poll_lock = asyncio.Lock()
-        self._tag_cache: dict[tuple[int, str], discord.ForumTag] = {}
+        self._ci_lock = asyncio.Lock()
+        self._checks_cache: dict[tuple[str, str], tuple[float, str]] = {}
 
     # ---- lifecycle ----
     async def setup_hook(self):
         await self.gh.start()
         log.info("GitHub authenticated as %s", self.gh.login)
+        self.store.migrate_layout()
         self._register_commands()
-        # NOTE: slash commands are registered separately with sync_commands.py
-        # (CommandTree.sync() hangs in this environment; run sync_commands.py
-        # after changing command definitions).
         self._register_loaded_views()
 
     async def on_ready(self):
@@ -761,6 +948,7 @@ class PilotBot(discord.Client):
         await self._ensure_structure()
         self._register_loaded_views()
         asyncio.create_task(self._poll_loop())
+        asyncio.create_task(self._ci_loop())
 
     async def close(self):
         try:
@@ -782,68 +970,44 @@ class PilotBot(discord.Client):
         if g is None:
             log.error("Bot is not in any guild; invite it first")
             return
-        # text activity channel
-        ch = g.get_channel(self.store.get_channel("activity") or 0)
-        if not isinstance(ch, discord.TextChannel):
-            ch = discord.utils.get(g.text_channels, name="bot-activity")
-            if ch is None:
-                ch = await g.create_text_channel("bot-activity", topic="GitHub Pilot status")
-            self.store.set_channel("activity", ch.id)
-        self.activity_channel = ch
+        self.channels["activity"] = await self._ensure_text_channel("bot-activity", "BOT", "GitHub Pilot status")
+        self.channels["issues"] = await self._ensure_text_channel("issues", "GITHUB", "GitHub issues — one card per issue; reply to a card to comment")
+        self.channels["pull-requests"] = await self._ensure_text_channel("pull-requests", "GITHUB", "GitHub pull requests — one card per PR with CI checks; reply to comment")
+        self.channels["ci"] = await self._ensure_text_channel("ci-status", "GITHUB", "GitHub Actions workflow run results")
 
-        # forum channels
-        self.issues_forum = await self._ensure_forum("issues")
-        self.prs_forum = await self._ensure_forum("pull-requests")
-
-    async def _ensure_forum(self, name: str) -> Optional[discord.ForumChannel]:
+    async def _ensure_text_channel(self, name: str, category_name: str, topic: str) -> Optional[discord.TextChannel]:
         g = self.guild
         assert g is not None
-        ch = g.get_channel(self.store.get_channel(name) or 0)
-        if not isinstance(ch, discord.ForumChannel):
-            ch = discord.utils.get(g.channels, name=name)
-            if ch is None:
-                ch = discord.utils.get(g.text_channels, name=name)
-            if ch is None:
-                ch = await g.create_forum(name=name, topic=f"GitHub {'pull requests' if name == 'pull-requests' else 'issues'} feed")
-            if isinstance(ch, discord.ForumChannel):
-                self.store.set_channel(name, ch.id)
-        if isinstance(ch, discord.ForumChannel):
-            # make sure required tags exist
-            wanted = ["Open", "Closed"] if name == "issues" else ["Open", "Draft", "Merged", "Closed"]
-            have = {t.name: t for t in ch.available_tags}
-            changed = False
-            tags = list(ch.available_tags)
-            for w in wanted:
-                if w not in have and len(tags) < 20:
-                    tags.append(discord.ForumTag(name=w))
-                    changed = True
-            if changed:
-                try:
-                    await ch.edit(available_tags=tags)
-                except Exception:
-                    log.exception("failed to create forum tags on %s", name)
-        return ch if isinstance(ch, discord.ForumChannel) else None
+        stored = self.store.get_channel(name)
+        ch = g.get_channel(stored) if stored else None
+        if isinstance(ch, discord.TextChannel):
+            return ch
+        # look by name
+        existing = discord.utils.find(lambda c: c.name == name, g.channels)
+        if existing is not None and not isinstance(existing, discord.TextChannel):
+            # old forum/voice channel with the same name -> remove it
+            try:
+                await existing.delete(reason="GitHub Pilot switched to feed layout")
+                await asyncio.sleep(1.0)
+            except Exception:
+                log.exception("could not delete old channel %s", name)
+            existing = None
+        if existing is None:
+            cat = discord.utils.get(g.categories, name=category_name)
+            existing = await g.create_text_channel(name, category=cat, topic=topic)
+        self.store.set_channel(name, existing.id)
+        log.info("Using feed channel #%s (%s)", name, existing.id)
+        return existing
 
-    def _forum_for(self, kind: str) -> Optional[discord.ForumChannel]:
-        return self.prs_forum if kind == "pr" else self.issues_forum
-
-    def _tag(self, forum: discord.ForumChannel, name: str) -> Optional[discord.ForumTag]:
-        for t in forum.available_tags:
-            if t.name == name:
-                return t
-        return None
-
-    def _tags_for_state(self, forum: discord.ForumChannel, state: str) -> list[discord.ForumTag]:
-        name = {"open": "Open", "closed": "Closed", "merged": "Merged", "draft": "Draft"}.get(state, "Open")
-        t = self._tag(forum, name)
-        return [t] if t else []
+    def _feed_channel(self, kind: str) -> Optional[discord.TextChannel]:
+        return self.channels.get("pull-requests" if kind == "pr" else "issues")
 
     def _register_loaded_views(self):
-        for row in self.store.db.execute("SELECT repo,number,kind,state,url FROM items WHERE thread_id IS NOT NULL").fetchall():
+        for row in self.store.db.execute("SELECT repo,number,kind,state,url FROM items WHERE message_id IS NOT NULL").fetchall():
             view = ItemView(self, row["repo"], int(row["number"]), row["kind"] == "pr", row["state"], row["url"] or "")
             self.add_view(view)
 
-    # ---- GitHub -> Discord ----
+    # ---- GitHub -> Discord (issues/PRs) ----
     async def _poll_loop(self):
         await asyncio.sleep(2)
         while not self.is_closed():
@@ -875,20 +1039,17 @@ class PilotBot(discord.Client):
             watched_set = set(watched)
             first_run = self.store.get_meta("last_poll") is None or full_reimport
             if first_run:
-                # import all currently open issues/PRs (up to 100 per repo)
                 count = 0
                 for repo in watched:
                     try:
                         items = await self.gh.list_repo_issues(repo, state="open")
                     except GitHubError as e:
-                        if e.status == 404 or e.status == 403:
+                        if e.status in (403, 404):
                             continue
                         log.warning("list %s failed: %s", repo, e)
                         continue
                     for issue in items:
-                        if "pull_request" in issue and issue.get("draft") is None:
-                            pass
-                        await self.handle_issue_upsert(issue, repo, announce_new=False, first_run=True)
+                        await self.handle_issue_upsert(issue, repo)
                         count += 1
                 log.info("Initial import: %d open items across %d repos", count, len(watched))
                 self.store.set_meta("last_poll", iso(datetime.now(timezone.utc)))
@@ -912,15 +1073,13 @@ class PilotBot(discord.Client):
                     continue
                 seen.add(key)
                 try:
-                    await self.handle_issue_upsert(issue, repo, announce_new=True)
+                    await self.handle_issue_upsert(issue, repo)
                 except Exception:
                     log.exception("upsert %s#%s failed", repo, issue.get("number"))
-                # comments
                 try:
                     await self.mirror_comments(repo, int(issue["number"]), since)
                 except Exception:
                     log.exception("comments %s#%s failed", repo, issue.get("number"))
-                # reviews for PRs
                 if "pull_request" in issue:
                     try:
                         await self.mirror_reviews(repo, int(issue["number"]))
@@ -928,110 +1087,106 @@ class PilotBot(discord.Client):
                         log.exception("reviews %s#%s failed", repo, issue.get("number"))
             self.store.set_meta("last_poll", now)
 
-    async def handle_issue_upsert(self, issue: dict, repo: str, *, announce_new: bool = False, first_run: bool = False) -> None:
+    async def _checks_for(self, repo: str, sha: str) -> str:
+        if not sha:
+            return ""
+        key = (repo, sha)
+        now = asyncio.get_event_loop().time()
+        cached = self._checks_cache.get(key)
+        if cached and now - cached[0] < 45:
+            return cached[1]
+        runs, combined_state = await self.gh.commit_checks(repo, sha)
+        summary = check_summary(runs, combined_state)
+        self._checks_cache[key] = (now, summary)
+        return summary
+
+    async def handle_issue_upsert(self, issue: dict, repo: str) -> None:
         norm = normalize_issue(issue, repo)
         existing = self.store.get_item(repo, norm["number"])
         kind = norm["kind"]
-        forum = self._forum_for(kind)
+        feed = self._feed_channel(kind)
         item = dict(norm)
+        item["ci_status"] = ""
+        item["head_ref"] = ""
+        item["head_sha"] = ""
 
-        if existing is None or existing["thread_id"] is None:
-            if forum is None:
-                # cannot create a post; still record
+        if kind == "pr":
+            try:
+                pr = await self.gh.pull(repo, norm["number"])
+                head = pr.get("head") or {}
+                item["head_ref"] = head.get("ref") or ""
+                item["head_sha"] = head.get("sha") or ""
+                if item["head_sha"]:
+                    item["ci_status"] = await self._checks_for(repo, item["head_sha"])
+            except Exception:
+                log.debug("PR details failed for %s#%s", repo, norm["number"], exc_info=True)
+
+        if existing is None or existing["message_id"] is None:
+            if feed is None:
                 self.store.upsert_item(item)
                 return
             try:
-                created = await forum.create_thread(
-                    name=thread_title(norm),
+                msg = await feed.send(
                     content=self._ping_prefix() + f"New {kind} in **{repo}**: [#{norm['number']} {norm['title']}]({norm['url']})",
-                    embed=build_embed(norm),
-                    applied_tags=self._tags_for_state(forum, norm["state"]),
+                    embed=build_embed(item),
                     view=ItemView(self, repo, norm["number"], kind == "pr", norm["state"], norm["url"]),
                 )
-                item["thread_id"] = created.thread.id
-                item["message_id"] = created.message.id
+                item["message_id"] = msg.id
                 self.store.upsert_item(item)
-                log.info("Created thread for %s#%s", repo, norm["number"])
+                log.info("Posted card for %s#%s", repo, norm["number"])
             except Exception:
-                log.exception("create_thread failed for %s#%s", repo, norm["number"])
+                log.exception("post card failed for %s#%s", repo, norm["number"])
                 self.store.upsert_item(item)
         else:
-            thread_id = int(existing["thread_id"])
-            message_id = int(existing["message_id"]) if existing["message_id"] else None
             self.store.upsert_item(item)
-            await self._update_card(repo, norm["number"], thread_id, message_id, item)
-            if existing["state"] != norm["state"]:
-                await self._post_state_update(thread_id, existing["state"], norm)
-            if announce_new and existing["state"] in ("open", "draft") and norm["state"] in ("open", "draft"):
-                pass
+            await self._update_card(repo, norm["number"], int(existing["message_id"]), item, old_state=existing["state"])
 
-    async def _update_card(self, repo: str, number: int, thread_id: int, message_id: Optional[int], item: dict) -> None:
+    async def _update_card(self, repo: str, number: int, message_id: int, item: dict, old_state: Optional[str] = None) -> None:
+        feed = self._feed_channel(item["kind"])
+        if feed is None:
+            return
         try:
-            thread = await self._get_thread(thread_id)
-            if thread is None:
-                return
-            forum = thread.parent if isinstance(thread.parent, discord.ForumChannel) else self._forum_for(item["kind"])
-            tags = self._tags_for_state(forum, item["state"]) if forum else []
-            if message_id:
-                try:
-                    msg = await thread.fetch_message(message_id)
-                    await msg.edit(embed=build_embed(item), view=ItemView(self, repo, number, item["kind"] == "pr", item["state"], item["url"]))
-                except discord.NotFound:
-                    pass
-            # locked/archived when closed/merged; unlocked otherwise
-            is_closed = item["state"] in ("closed", "merged")
-            if is_closed:
-                try:
-                    await thread.edit(archived=True, locked=True, applied_tags=tags)
-                except Exception:
-                    log.debug("archive failed for thread %s", thread_id)
-            else:
-                if thread.archived or thread.locked:
-                    await thread.edit(archived=False, locked=False, applied_tags=tags)
-                elif tags:
-                    await thread.edit(applied_tags=tags)
+            msg = await feed.fetch_message(message_id)
+            await msg.edit(
+                embed=build_embed(item),
+                view=ItemView(self, repo, number, item["kind"] == "pr", item["state"], item["url"]),
+            )
+            if old_state and old_state != item["state"]:
+                text = {
+                    "closed": f"🔴 **Closed** by @{item.get('author') or 'someone'}",
+                    "merged": f"🟣 **Merged** by @{item.get('author') or 'someone'}",
+                    "open": "🟢 **Reopened**",
+                    "draft": "⚪ **Marked as draft**",
+                }.get(item["state"], f"State changed: {old_state} → {item['state']}")
+                await msg.reply(text, mention_author=False)
+        except discord.NotFound:
+            pass
         except Exception:
             log.exception("_update_card failed %s#%s", repo, number)
 
-    async def _post_state_update(self, thread_id: int, old_state: str, item: dict) -> None:
-        thread = await self._get_thread(thread_id)
-        if thread is None:
-            return
+    async def _reply_to_card(self, repo: str, number: int, kind: str, content: str, embed: Optional[discord.Embed] = None) -> Optional[int]:
+        feed = self._feed_channel(kind)
+        row = self.store.get_item(repo, number)
+        if feed is None or row is None or not row["message_id"]:
+            return None
         try:
-            if thread.archived:
-                await thread.edit(archived=False)
-            text = {
-                "closed": f"🔴 **Closed** by @{item.get('author') or 'someone'}",
-                "merged": f"🟣 **Merged** by @{item.get('author') or 'someone'}",
-                "open": "🟢 **Reopened**",
-                "draft": "⚪ **Marked as draft**",
-            }.get(item["state"], f"State changed: {old_state} → {item['state']}")
-            await thread.send(text)
+            card = await feed.fetch_message(int(row["message_id"]))
+            msg = await card.reply(content, embed=embed, mention_author=False)
+            return msg.id
         except Exception:
-            log.exception("_post_state_update failed")
-
-    async def _get_thread(self, thread_id: int) -> Optional[discord.Thread]:
-        ch = self.get_channel(thread_id)
-        if isinstance(ch, discord.Thread):
-            return ch
-        if self.guild:
+            log.exception("reply to card failed %s#%s", repo, number)
             try:
-                ch = await self.guild.fetch_channel(thread_id)
-                if isinstance(ch, discord.Thread):
-                    return ch
+                msg = await feed.send(content, embed=embed)
+                return msg.id
             except Exception:
                 return None
-        return None
 
     async def mirror_comments(self, repo: str, number: int, since_iso: str) -> None:
         row = self.store.get_item(repo, number)
-        if row is None or row["thread_id"] is None:
+        if row is None:
             return
         comments = await self.gh.list_comments_since(repo, number, since_iso)
         if not comments:
-            return
-        thread = await self._get_thread(int(row["thread_id"]))
-        if thread is None:
             return
         for c in comments:
             cid = int(c["id"])
@@ -1041,26 +1196,18 @@ class PilotBot(discord.Client):
             body = (c.get("body") or "").strip()
             if len(body) > 1800:
                 body = body[:1797] + "..."
-            prefix = self._ping_prefix() if author != self.gh.login else ""
             embed = discord.Embed(description=body or "_empty comment_", color=discord.Color.blurple(), timestamp=datetime.now(timezone.utc))
             embed.set_author(name=f"@{author} commented on GitHub", url=c.get("html_url"))
-            try:
-                if thread.archived:
-                    await thread.edit(archived=False)
-                msg = await thread.send(prefix + f"💬 **@{author}** commented on [{repo}#{number}]({c.get('html_url')})", embed=embed)
-                self.store.add_comment(repo, number, cid, author, msg.id)
-            except Exception:
-                log.exception("failed to mirror comment %s", cid)
+            prefix = self._ping_prefix() if author != self.gh.login else ""
+            msg_id = await self._reply_to_card(repo, number, row["kind"], prefix + f"💬 **@{author}** commented on [{repo}#{number}]({c.get('html_url')})", embed)
+            self.store.add_comment(repo, number, cid, author, msg_id)
 
     async def mirror_reviews(self, repo: str, number: int) -> None:
         row = self.store.get_item(repo, number)
-        if row is None or row["thread_id"] is None:
+        if row is None:
             return
         reviews = await self.gh.list_reviews(repo, number)
         if not reviews:
-            return
-        thread = await self._get_thread(int(row["thread_id"]))
-        if thread is None:
             return
         for r in reviews:
             rid = int(r["id"])
@@ -1081,56 +1228,192 @@ class PilotBot(discord.Client):
             }.get(state, state)
             embed = discord.Embed(description=body[:1800] if body else f"_{label}_", color=discord.Color.teal())
             embed.set_author(name=f"@{author} {label} on GitHub", url=r.get("html_url"))
-            try:
-                if thread.archived:
-                    await thread.edit(archived=False)
-                msg = await thread.send(self._ping_prefix() + f"👀 **@{author}** {label} [PR #{number}]({r.get('html_url')})", embed=embed)
-                self.store.add_review(repo, number, rid, author, msg.id)
-            except Exception:
-                log.exception("failed to mirror review %s", rid)
+            msg_id = await self._reply_to_card(repo, number, row["kind"], self._ping_prefix() + f"👀 **@{author}** {label} [PR #{number}]({r.get('html_url')})", embed)
+            self.store.add_review(repo, number, rid, author, msg_id)
 
     async def refresh_item(self, repo: str, number: int) -> None:
         try:
             issue = await self.gh.issue(repo, number)
         except GitHubError:
             return
-        await self.handle_issue_upsert(issue, repo, announce_new=False)
+        await self.handle_issue_upsert(issue, repo)
 
-    async def announce_own_comment(self, repo: str, number: int, _repo_again: str, c: dict) -> Optional[int]:
+    async def announce_own_comment(self, repo: str, number: int, c: dict) -> Optional[int]:
         row = self.store.get_item(repo, number)
-        if row is None or row["thread_id"] is None:
-            return None
-        thread = await self._get_thread(int(row["thread_id"]))
-        if thread is None:
+        if row is None:
             return None
         author = (c.get("user") or {}).get("login", self.gh.login)
         body = (c.get("body") or "").strip()
         embed = discord.Embed(description=body[:1800] or "_empty comment_", color=discord.Color.blurple(), timestamp=datetime.now(timezone.utc))
         embed.set_author(name=f"@{author} commented (via Discord)", url=c.get("html_url"))
-        try:
-            if thread.archived:
-                await thread.edit(archived=False)
-            msg = await thread.send(f"💬 **@{author}** commented on [{repo}#{number}]({c.get('html_url')})", embed=embed)
-            return msg.id
-        except Exception:
-            log.exception("announce_own_comment failed")
-            return None
+        return await self._reply_to_card(repo, number, row["kind"], f"💬 **@{author}** commented on [{repo}#{number}]({c.get('html_url')})", embed)
 
     def _ping_prefix(self) -> str:
-        if self.owner_id and not (ENV.get("PING_ON_EVENTS") or "true").lower() == "false":
+        if self.owner_id and (ENV.get("PING_ON_EVENTS") or "true").lower() != "false":
             return f"<@{self.owner_id}> "
         return ""
+
+    # ---- CI / GitHub Actions ----
+    async def _ci_loop(self):
+        await asyncio.sleep(5)
+        first = True
+        while not self.is_closed():
+            try:
+                await self.poll_ci(first=first)
+                first = False
+            except Exception:
+                log.exception("CI poll failed")
+            await asyncio.sleep(CI_POLL_INTERVAL)
+
+    async def poll_ci(self, *, first: bool = False, sync_repos: bool = False) -> None:
+        async with self._ci_lock:
+            if sync_repos or not self.store.all_known_repos():
+                await self.sync_repos()
+            watched = self.store.watched_repos()
+            seed: list[tuple[str, dict]] = []
+            for repo in watched:
+                try:
+                    runs = await self.gh.workflow_runs(repo, per_page=15)
+                except GitHubError as e:
+                    if e.status not in (403, 404):
+                        log.debug("actions runs %s failed: %s", repo, e)
+                    continue
+                except Exception:
+                    log.exception("workflow_runs %s failed", repo)
+                    continue
+                for run in runs:
+                    rid = int(run["id"])
+                    prev = self.store.get_run(repo, rid)
+                    status = run.get("status") or ""
+                    conclusion = run.get("conclusion") or ""
+                    if first:
+                        self.store.upsert_run(repo, run)
+                        if status == "completed" and run.get("updated_at"):
+                            try:
+                                updated = datetime.strptime(run["updated_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+                                if updated >= datetime.now(timezone.utc) - timedelta(hours=24):
+                                    seed.append((repo, run))
+                            except Exception:
+                                pass
+                        continue
+                    changed = prev is None or (prev["status"] or "") != status or (prev["conclusion"] or "") != conclusion
+                    if not changed:
+                        continue
+                    existing_msg = prev["posted_msg_id"] if prev is not None else None
+                    self.store.upsert_run(repo, run)
+                    if status == "completed":
+                        msg_id = await self.post_ci_run(repo, run, existing_msg_id=existing_msg)
+                        if msg_id:
+                            self.store.set_run_message(repo, rid, msg_id)
+                        # refresh PR cards on the same branch so checks update
+                        branch = run.get("head_branch") or ""
+                        if branch:
+                            for prow in self.store.open_prs_for_branch(repo, branch):
+                                try:
+                                    await self.refresh_item(repo, int(prow["number"]))
+                                except Exception:
+                                    log.debug("refresh PR after run failed", exc_info=True)
+            if first and seed:
+                seed.sort(key=lambda x: x[1].get("updated_at") or "", reverse=True)
+                for repo, run in seed[:12]:
+                    msg_id = await self.post_ci_run(repo, run)
+                    if msg_id:
+                        self.store.set_run_message(repo, int(run["id"]), msg_id)
+            self.store.set_meta("ci_last_poll", iso(datetime.now(timezone.utc)))
+
+    async def _run_embed(self, repo: str, run: dict) -> tuple[discord.Embed, str]:
+        conclusion = run.get("conclusion") or ""
+        status = run.get("status") or ""
+        label, color = run_conclusion_label(conclusion if status == "completed" else status)
+        name = run.get("name") or "workflow"
+        title = f"{name} #{run.get('run_number', '')} · {label}"
+        if len(title) > 250:
+            title = title[:247] + "..."
+        e = discord.Embed(title=title, url=run.get("html_url") or None, color=color)
+        disp = run.get("display_title") or ""
+        if not disp and isinstance(run.get("head_commit"), dict):
+            lines = (run["head_commit"].get("message") or "").splitlines()
+            disp = lines[0] if lines else ""
+        if disp:
+            e.description = disp[:400]
+        e.add_field(name="Repository", value=f"[{repo}](https://github.com/{repo})", inline=True)
+        e.add_field(name="Branch", value=f"`{run.get('head_branch') or '?'}`", inline=True)
+        e.add_field(name="Event", value=f"`{run.get('event') or '?'}`", inline=True)
+        actor = (run.get("actor") or {}).get("login") if isinstance(run.get("actor"), dict) else ""
+        if actor:
+            e.add_field(name="Actor", value=f"@{actor}", inline=True)
+        sha = (run.get("head_sha") or "")[:7]
+        if sha:
+            e.add_field(name="Commit", value=f"`{sha}`", inline=True)
+        if run.get("updated_at"):
+            e.timestamp = datetime.strptime(run["updated_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        prs = run.get("pull_requests") or []
+        if prs:
+            links = ", ".join(f"[#{p.get('number')}](https://github.com/{repo}/pull/{p.get('number')})" for p in prs[:5])
+            e.add_field(name="Pull requests", value=links, inline=True)
+        failed_jobs: list[str] = []
+        if status == "completed" and conclusion in ("failure", "timed_out", "startup_failure", "cancelled"):
+            try:
+                jobs = await self.gh.run_jobs(repo, int(run["id"]))
+            except Exception:
+                jobs = []
+            for job in jobs:
+                jc = (job.get("conclusion") or "").lower()
+                if jc in ("failure", "timed_out", "cancelled"):
+                    failed_steps = [s.get("name") for s in (job.get("steps") or []) if (s.get("conclusion") or "").lower() in ("failure", "timed_out", "cancelled")]
+                    line = f"**{job.get('name')}**"
+                    if failed_steps:
+                        line += " — " + ", ".join(failed_steps[:4])
+                    failed_jobs.append(line[:200])
+            if failed_jobs:
+                e.add_field(name="Failed jobs", value="\n".join(failed_jobs[:8])[:1000], inline=False)
+
+        content = ""
+        if status == "completed" and conclusion in ("failure", "timed_out", "startup_failure"):
+            content = self._ping_prefix() + f"❌ **{name}** failed on `{run.get('head_branch') or '?'}` in **{repo}**"
+        return e, content
+
+    async def post_ci_run(self, repo: str, run: dict, existing_msg_id: Optional[int] = None) -> Optional[int]:
+        ch = self.channels.get("ci")
+        if ch is None:
+            return None
+        try:
+            embed, content = await self._run_embed(repo, run)
+            view = discord.ui.View(timeout=None)
+            if run.get("html_url"):
+                view.add_item(discord.ui.Button(label="View run & logs", style=discord.ButtonStyle.link, url=run["html_url"], emoji="🔗"))
+            if existing_msg_id:
+                try:
+                    msg = await ch.fetch_message(int(existing_msg_id))
+                    await msg.edit(content=content or None, embed=embed, view=view)
+                    return msg.id
+                except discord.NotFound:
+                    pass
+            msg = await ch.send(content or None, embed=embed, view=view)
+            return msg.id
+        except Exception:
+            log.exception("post_ci_run failed %s#%s", repo, run.get("id"))
+            return None
 
     # ---- Discord -> GitHub ----
     async def on_message(self, message: discord.Message):
         if message.author.bot or message.webhook_id:
             return
-        if not isinstance(message.channel, discord.Thread):
+        # reply to a card message in #issues / #pull-requests -> GitHub comment
+        if not message.reference or not message.reference.message_id:
             return
-        thread = message.channel
-        if thread.parent_id not in {self.issues_forum.id if self.issues_forum else 0, self.prs_forum.id if self.prs_forum else 0}:
+        feed_ids = {c.id for c in (self.channels.get("issues"), self.channels.get("pull-requests")) if c is not None}
+        if message.channel.id not in feed_ids:
             return
-        row = self.store.get_item_by_thread(thread.id)
+        try:
+            ref = message.reference.resolved
+            if ref is None:
+                ref = await message.channel.fetch_message(message.reference.message_id)
+        except Exception:
+            return
+        if ref.author.id != self.user.id:
+            return
+        row = self.store.get_item_by_message(ref.id)
         if row is None:
             return
         repo, number = row["repo"], int(row["number"])
@@ -1148,7 +1431,7 @@ class PilotBot(discord.Client):
             except Exception:
                 pass
         except Exception as e:
-            log.exception("thread reply -> GitHub failed")
+            log.exception("feed reply -> GitHub failed")
             try:
                 await message.reply(f"❌ Could not post to GitHub: {e}", mention_author=False)
             except Exception:
@@ -1169,14 +1452,14 @@ class PilotBot(discord.Client):
                 watched = self.store.watched_repos()
                 open_issues = self.store.count_items("issue", "open")
                 open_prs = self.store.count_items("pr", "open") + self.store.count_items("pr", "draft")
-                last = self.store.get_meta("last_poll") or "never"
                 embed = discord.Embed(title="GitHub Pilot", color=discord.Color.blurple())
                 embed.add_field(name="GitHub user", value=f"@{self.gh.login}", inline=True)
                 embed.add_field(name="Watched repos", value=str(len(watched)), inline=True)
                 embed.add_field(name="Open issues", value=str(open_issues), inline=True)
                 embed.add_field(name="Open PRs", value=str(open_prs), inline=True)
-                embed.add_field(name="Last poll", value=last, inline=False)
-                embed.set_footer(text=f"Polling every {POLL_INTERVAL}s")
+                embed.add_field(name="Last issue poll", value=self.store.get_meta("last_poll") or "never", inline=False)
+                embed.add_field(name="Last CI poll", value=self.store.get_meta("ci_last_poll") or "never", inline=False)
+                embed.set_footer(text=f"Issues every {POLL_INTERVAL}s · CI every {CI_POLL_INTERVAL}s")
                 await interaction.followup.send(embed=embed, ephemeral=True)
             except Exception as e:
                 await interaction.followup.send(f"❌ {e}", ephemeral=True)
@@ -1211,13 +1494,13 @@ class PilotBot(discord.Client):
                 if not rows:
                     await interaction.followup.send("No matching pull requests found in local cache. Try `/sync` first.", ephemeral=True)
                     return
-                lines = [f"{state_emoji(r['state'])} [`{r['repo']}#{r['number']}`]({r['url']}) {r['title'][:80]}" for r in rows]
+                lines = [f"{state_emoji(r['state'])} [`{r['repo']}#{r['number']}`]({r['url']}) {r['title'][:80]}" + (f" · {r['ci_status']}" if r["ci_status"] else "") for r in rows]
                 e = discord.Embed(title=f"Pull requests · {st}" + (f" · {full}" if full else ""), description="\n".join(lines)[:4000], color=discord.Color.purple())
                 await interaction.followup.send(embed=e, ephemeral=True)
             except Exception as e:
                 await interaction.followup.send(f"❌ {e}", ephemeral=True)
 
-        async def _target(interaction: discord.Interaction, repo: str, number: int) -> Optional[str]:
+        async def _target(interaction: discord.Interaction, repo: str) -> Optional[str]:
             full = parse_repo(repo, self.gh.login)
             if not full:
                 await interaction.followup.send("❌ Repo must be `owner/name` or a single repo name.", ephemeral=True)
@@ -1228,12 +1511,12 @@ class PilotBot(discord.Client):
         @app_commands.describe(repo="owner/name or repo name", number="Issue/PR number", text="Comment body (Markdown)")
         async def comment(interaction: discord.Interaction, repo: str, number: int, text: str):
             await interaction.response.defer(ephemeral=True, thinking=True)
-            full = await _target(interaction, repo, number)
+            full = await _target(interaction, repo)
             if not full:
                 return
             try:
                 c = await self.gh.create_comment(full, number, text)
-                msg_id = await self.announce_own_comment(full, number, full, c)
+                msg_id = await self.announce_own_comment(full, number, c)
                 self.store.add_comment(full, number, int(c["id"]), self.gh.login, msg_id)
                 await interaction.followup.send(f"✅ Commented on {full}#{number}: {c.get('html_url')}", ephemeral=True)
             except Exception as e:
@@ -1243,7 +1526,7 @@ class PilotBot(discord.Client):
         @app_commands.describe(repo="owner/name or repo name", number="Issue/PR number", reason="Optional reason (issue only)", as_completed="Close as completed (else not planned)")
         async def close_cmd(interaction: discord.Interaction, repo: str, number: int, reason: Optional[str] = None, as_completed: bool = True):
             await interaction.response.defer(ephemeral=True, thinking=True)
-            full = await _target(interaction, repo, number)
+            full = await _target(interaction, repo)
             if not full:
                 return
             try:
@@ -1273,7 +1556,7 @@ class PilotBot(discord.Client):
         @app_commands.describe(repo="owner/name or repo name", number="Issue/PR number")
         async def reopen_cmd(interaction: discord.Interaction, repo: str, number: int):
             await interaction.response.defer(ephemeral=True, thinking=True)
-            full = await _target(interaction, repo, number)
+            full = await _target(interaction, repo)
             if not full:
                 return
             try:
@@ -1287,7 +1570,7 @@ class PilotBot(discord.Client):
         @app_commands.describe(repo="owner/name or repo name", number="Issue/PR number", add="Comma-separated labels to add", remove="Comma-separated labels to remove")
         async def label_cmd(interaction: discord.Interaction, repo: str, number: int, add: Optional[str] = None, remove: Optional[str] = None):
             await interaction.response.defer(ephemeral=True, thinking=True)
-            full = await _target(interaction, repo, number)
+            full = await _target(interaction, repo)
             if not full:
                 return
             try:
@@ -1311,7 +1594,7 @@ class PilotBot(discord.Client):
         @app_commands.describe(repo="owner/name or repo name", number="Issue/PR number", users="Comma-separated GitHub logins (empty = clear all)")
         async def assign_cmd(interaction: discord.Interaction, repo: str, number: int, users: Optional[str] = None):
             await interaction.response.defer(ephemeral=True, thinking=True)
-            full = await _target(interaction, repo, number)
+            full = await _target(interaction, repo)
             if not full:
                 return
             try:
@@ -1327,17 +1610,16 @@ class PilotBot(discord.Client):
         @app_commands.choices(verdict=[app_commands.Choice(name="approve", value="APPROVE"), app_commands.Choice(name="request_changes", value="REQUEST_CHANGES"), app_commands.Choice(name="comment", value="COMMENT")])
         async def review_cmd(interaction: discord.Interaction, repo: str, number: int, verdict: app_commands.Choice[str], body: Optional[str] = None):
             await interaction.response.defer(ephemeral=True, thinking=True)
-            full = await _target(interaction, repo, number)
+            full = await _target(interaction, repo)
             if not full:
                 return
             try:
                 r = await self.gh.create_review(full, number, verdict.value, body or "")
                 if body and r.get("id"):
                     self.store.add_review(full, number, int(r["id"]), self.gh.login, None)
-                # post body as a thread note if the review has a body
                 if body:
                     try:
-                        await self.announce_own_comment(full, number, full, {"id": 0, "body": body, "user": {"login": self.gh.login}, "html_url": f"https://github.com/{full}/pull/{number}"})
+                        await self.announce_own_comment(full, number, {"id": 0, "body": body, "user": {"login": self.gh.login}, "html_url": f"https://github.com/{full}/pull/{number}"})
                     except Exception:
                         pass
                 await interaction.followup.send(f"✅ Review submitted on {full}#{number}: {verdict.name}.", ephemeral=True)
@@ -1349,7 +1631,7 @@ class PilotBot(discord.Client):
         @app_commands.choices(method=[app_commands.Choice(name="merge", value="merge"), app_commands.Choice(name="squash", value="squash"), app_commands.Choice(name="rebase", value="rebase")])
         async def merge_cmd(interaction: discord.Interaction, repo: str, number: int, method: Optional[app_commands.Choice[str]] = None):
             await interaction.response.defer(ephemeral=True, thinking=True)
-            full = await _target(interaction, repo, number)
+            full = await _target(interaction, repo)
             if not full:
                 return
             try:
@@ -1378,7 +1660,115 @@ class PilotBot(discord.Client):
             except Exception as e:
                 await interaction.followup.send(f"❌ {e}", ephemeral=True)
 
-        @self.tree.command(name="watch", description="Watch a repo (receive its issues/PRs)")
+        @self.tree.command(name="actions", description="Show recent GitHub Actions workflow runs")
+        @app_commands.describe(repo="owner/name or repo name (empty = all)", limit="Max results")
+        async def actions_cmd(interaction: discord.Interaction, repo: Optional[str] = None, limit: app_commands.Range[int, 1, 25] = 10):
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            try:
+                full = parse_repo(repo, self.gh.login) if repo else None
+                if repo and not full:
+                    await interaction.followup.send("❌ Repo must be `owner/name` or a repo name.", ephemeral=True)
+                    return
+                rows = self.store.list_runs(full, limit)
+                live = False
+                if not rows and full:
+                    try:
+                        runs = await self.gh.workflow_runs(full, per_page=limit)
+                        rows = []
+                        for r in runs:
+                            self.store.upsert_run(full, r)
+                        rows = self.store.list_runs(full, limit)
+                        live = True
+                    except Exception as e:
+                        await interaction.followup.send(f"❌ {e}", ephemeral=True)
+                        return
+                if not rows:
+                    await interaction.followup.send("No workflow runs recorded yet. Try `/sync` or specify a repo.", ephemeral=True)
+                    return
+                lines = []
+                for r in rows:
+                    label, _ = run_conclusion_label(r["conclusion"] if r["status"] == "completed" else r["status"])
+                    lines.append(f"{label} · [`{r['repo']}#{r['run_id']}`]({r['url']}) **{r['workflow_name'] or 'workflow'}** — `{r['head_branch'] or '?'}` · <t:{int(datetime.strptime(r['updated_at'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc).timestamp())}:R>" if r["updated_at"] else f"{label} · [{r['workflow_name']}]({r['url']})")
+                e = discord.Embed(title="GitHub Actions" + (f" · {full}" if full else ""), description="\n".join(lines)[:4000], color=discord.Color.dark_teal())
+                e.set_footer(text="Use /run repo run_id for job & step details")
+                await interaction.followup.send(embed=e, ephemeral=True)
+            except Exception as e:
+                await interaction.followup.send(f"❌ {e}", ephemeral=True)
+
+        @self.tree.command(name="run", description="Show details of a GitHub Actions run (jobs and steps)")
+        @app_commands.describe(repo="owner/name or repo name", run_id="Workflow run ID (from /actions)")
+        async def run_cmd(interaction: discord.Interaction, repo: str, run_id: int):
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            full = await _target(interaction, repo)
+            if not full:
+                return
+            try:
+                run = await self.gh.run_detail(full, run_id)
+                jobs = await self.gh.run_jobs(full, run_id)
+                embed, _ = await self._run_embed(full, run)
+                lines = []
+                for job in jobs:
+                    jc = (job.get("conclusion") or job.get("status") or "").lower()
+                    icon = "✅" if jc in ("success", "skipped", "neutral") else ("❌" if jc in ("failure", "timed_out", "cancelled") else "⏳")
+                    line = f"{icon} **{job.get('name')}**"
+                    steps = [f"{'❌' if (s.get('conclusion') or '') in ('failure','timed_out','cancelled') else '✅' if s.get('conclusion') == 'success' else '⏳'} {s.get('name')}" for s in (job.get("steps") or [])]
+                    if steps:
+                        line += "\n  " + " · ".join(steps[:12])
+                    lines.append(line)
+                if lines:
+                    embed.add_field(name="Jobs", value="\n".join(lines)[:1024], inline=False)
+                view = discord.ui.View(timeout=None)
+                if run.get("html_url"):
+                    view.add_item(discord.ui.Button(label="View run & logs", style=discord.ButtonStyle.link, url=run["html_url"], emoji="🔗"))
+                await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+            except Exception as e:
+                await interaction.followup.send(f"❌ {e}", ephemeral=True)
+
+        @self.tree.command(name="rerun", description="Re-run a GitHub Actions workflow run")
+        @app_commands.describe(repo="owner/name or repo name", run_id="Workflow run ID", failed_only="Only re-run failed jobs")
+        async def rerun_cmd(interaction: discord.Interaction, repo: str, run_id: int, failed_only: bool = False):
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            full = await _target(interaction, repo)
+            if not full:
+                return
+            try:
+                await self.gh.rerun(full, run_id, failed_only)
+                await interaction.followup.send(f"✅ Re-run requested for {full} run `{run_id}`" + (" (failed jobs only)." if failed_only else "."), ephemeral=True)
+            except Exception as e:
+                await interaction.followup.send(f"❌ {e}", ephemeral=True)
+
+        @self.tree.command(name="cancel", description="Cancel a running GitHub Actions workflow run")
+        @app_commands.describe(repo="owner/name or repo name", run_id="Workflow run ID")
+        async def cancel_cmd(interaction: discord.Interaction, repo: str, run_id: int):
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            full = await _target(interaction, repo)
+            if not full:
+                return
+            try:
+                await self.gh.cancel_run(full, run_id)
+                await interaction.followup.send(f"✅ Cancel requested for {full} run `{run_id}`.", ephemeral=True)
+            except Exception as e:
+                await interaction.followup.send(f"❌ {e}", ephemeral=True)
+
+        @self.tree.command(name="workflows", description="List workflow files in a repository")
+        @app_commands.describe(repo="owner/name or repo name")
+        async def workflows_cmd(interaction: discord.Interaction, repo: str):
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            full = await _target(interaction, repo)
+            if not full:
+                return
+            try:
+                wfs = await self.gh.list_workflows(full)
+                if not wfs:
+                    await interaction.followup.send("No workflows found.", ephemeral=True)
+                    return
+                lines = [f"• **{w.get('name')}** (`{w.get('path')}`) — {w.get('state')}" for w in wfs]
+                e = discord.Embed(title=f"Workflows · {full}", description="\n".join(lines)[:4000], color=discord.Color.dark_teal())
+                await interaction.followup.send(embed=e, ephemeral=True)
+            except Exception as e:
+                await interaction.followup.send(f"❌ {e}", ephemeral=True)
+
+        @self.tree.command(name="watch", description="Watch a repo (receive its issues/PRs/CI)")
         @app_commands.describe(repo="owner/name or repo name")
         async def watch_cmd(interaction: discord.Interaction, repo: str):
             await interaction.response.defer(ephemeral=True, thinking=True)
@@ -1407,13 +1797,14 @@ class PilotBot(discord.Client):
             text = "\n".join(f"• `{r}`" for r in repos) if repos else "_none_"
             await interaction.followup.send(f"**Watched repos ({len(repos)})**\n{text}"[:1900], ephemeral=True)
 
-        @self.tree.command(name="sync", description="Force refresh of repos and latest GitHub activity")
+        @self.tree.command(name="sync", description="Force refresh of repos issues/PRs and CI runs")
         async def sync_cmd(interaction: discord.Interaction):
             await interaction.response.defer(ephemeral=True, thinking=True)
             try:
                 await self.sync_repos()
                 await self.poll_once(sync_repos=False)
-                await interaction.followup.send("✅ Synced.", ephemeral=True)
+                await self.poll_ci(sync_repos=False)
+                await interaction.followup.send("✅ Synced issues, PRs and CI runs.", ephemeral=True)
             except Exception as e:
                 await interaction.followup.send(f"❌ {e}", ephemeral=True)
 

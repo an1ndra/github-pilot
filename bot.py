@@ -996,6 +996,7 @@ class PilotBot(discord.Client):
         log.info("Discord ready as %s", self.user)
         self._resolve_guild()
         await self._ensure_structure()
+        log.info("Channel structure ready; registering views and starting pollers")
         self._register_loaded_views()
         asyncio.create_task(self._poll_loop())
         asyncio.create_task(self._ci_loop())
@@ -1178,8 +1179,11 @@ class PilotBot(discord.Client):
                         log.warning("list %s failed: %s", repo, e)
                         continue
                     for issue in items:
-                        await self.handle_issue_upsert(issue, repo)
-                        count += 1
+                        try:
+                            await self.handle_issue_upsert(issue, repo)
+                            count += 1
+                        except Exception:
+                            log.exception("initial import failed for %s#%s", repo, issue.get("number"))
                 log.info("Initial import: %d open items across %d repos", count, len(watched))
                 self.store.set_meta("last_poll", iso(datetime.now(timezone.utc)))
                 return

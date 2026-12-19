@@ -1193,25 +1193,29 @@ class PilotBot(discord.Client):
             watched = self.store.watched_repos()
             await self._notify(f"🔁 watched repos: {len(watched)}")
             watched_set = set(watched)
-            first_run = self.store.get_meta("last_poll") is None or full_reimport
+            first_run = self.store.get_meta("last_poll") is None or full_reimport or self.store.count_items() == 0
             log.info("poll_once: %d watched repos, first_run=%s", len(watched), first_run)
             if first_run:
                 count = 0
+                errs = 0
+                sample_err = ""
                 for repo in watched:
                     try:
                         items = await self.gh.list_repo_issues(repo, state="open")
                     except GitHubError as e:
                         log.warning("list %s failed: %s", repo, e)
                         continue
-                    log.info("initial import: %s has %d open items", repo, len(items))
                     for issue in items:
                         try:
                             await self.handle_issue_upsert(issue, repo)
                             count += 1
-                        except Exception:
+                        except Exception as e:
+                            errs += 1
+                            if not sample_err:
+                                sample_err = f"{repo}#{issue.get('number')}: {e!r}"
                             log.exception("initial import failed for %s#%s", repo, issue.get("number"))
-                log.info("Initial import: %d open items across %d repos", count, len(watched))
-                await self._notify(f"📥 Initial import complete: {count} open items across {len(watched)} repos.")
+                log.info("Initial import: %d open items across %d repos (%d errors)", count, len(watched), errs)
+                await self._notify(f"📥 Initial import: {count} items across {len(watched)} repos, {errs} errors." + (f" First error: {sample_err[:250]}" if sample_err else ""))
                 self.store.set_meta("last_poll", iso(datetime.now(timezone.utc)))
                 return
 

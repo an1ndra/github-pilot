@@ -22,6 +22,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
+from zoneinfo import ZoneInfo
 
 import aiohttp
 import discord
@@ -133,6 +134,16 @@ class Store:
                 posted_msg_id INTEGER,
                 PRIMARY KEY (repo, run_id)
             );
+            CREATE TABLE IF NOT EXISTS reminders (
+                reminder_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                time TEXT NOT NULL,
+                tz TEXT NOT NULL DEFAULT 'Asia/Kolkata',
+                message TEXT NOT NULL,
+                channel_id INTEGER NOT NULL,
+                created_by INTEGER,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_sent TEXT
+            );
             """
         )
         # migrate older items table
@@ -183,6 +194,40 @@ class Store:
 
     def del_channel(self, name: str) -> None:
         self.db.execute("DELETE FROM channels WHERE name=?", (name,))
+        self.db.commit()
+
+    # ---- daily reminders ----
+    def count_all_reminders(self) -> int:
+        r = self.db.execute("SELECT COUNT(*) c FROM reminders").fetchone()
+        return int(r["c"])
+
+    def set_reminder(self, time_str: str, tz: str, message: str, channel_id: int, created_by: Optional[int]) -> int:
+        # one reminder per channel (replaces previous)
+        self.db.execute("DELETE FROM reminders WHERE channel_id=?", (channel_id,))
+        cur = self.db.execute(
+            "INSERT INTO reminders(time,tz,message,channel_id,created_by,enabled) VALUES(?,?,?,?,?,1)",
+            (time_str, tz, message, channel_id, created_by),
+        )
+        self.db.commit()
+        return int(cur.lastrowid)
+
+    def disable_reminders(self, channel_id: Optional[int] = None) -> int:
+        if channel_id is not None:
+            cur = self.db.execute("UPDATE reminders SET enabled=0 WHERE channel_id=?", (channel_id,))
+        else:
+            cur = self.db.execute("UPDATE reminders SET enabled=0")
+        self.db.commit()
+        return cur.rowcount
+
+    def list_reminders(self, enabled_only: bool = True) -> list[sqlite3.Row]:
+        q = "SELECT * FROM reminders"
+        if enabled_only:
+            q += " WHERE enabled=1"
+        q += " ORDER BY time"
+        return self.db.execute(q).fetchall()
+
+    def mark_reminder_sent(self, reminder_id: int, day_str: str) -> None:
+        self.db.execute("UPDATE reminders SET last_sent=? WHERE reminder_id=?", (day_str, reminder_id))
         self.db.commit()
 
     # ---- repos ----
@@ -979,9 +1024,30 @@ class PilotBot(discord.Client):
         log.info("Discord ready as %s", self.user)
         self._resolve_guild()
         await self._ensure_structure()
+        self._seed_default_reminder()
         self._register_loaded_views()
         asyncio.create_task(self._poll_loop())
         asyncio.create_task(self._ci_loop())
+        asyncio.create_task(self._reminder_loop())
+
+    def _seed_default_reminder(self) -> None:
+        """On a brand new DB, seed one daily study reminder at 19:00 IST."""
+        try:
+            if self.store.count_all_reminders() > 0:
+                return
+            ch = self.channels.get("study-reminders")
+            if ch is None:
+                return
+            self.store.set_reminder(
+                "19:00",
+                "Asia/Kolkata",
+                "📚 Daily study reminder — review #notes and join the Study Room voice channel for a focus session.",
+                ch.id,
+                self.owner_id,
+            )
+            log.info("Seeded default daily reminder at 19:00 Asia/Kolkata in #%s", ch.name)
+        except Exception:
+            log.exception("could not seed default reminder")
 
     async def close(self):
         try:
@@ -1007,6 +1073,9 @@ class PilotBot(discord.Client):
         self.channels["issues"] = await self._ensure_text_channel("issues", "GITHUB", "GitHub issues — one card per issue; reply to a card to comment")
         self.channels["pull-requests"] = await self._ensure_text_channel("pull-requests", "GITHUB", "GitHub pull requests — one card per PR with CI checks; reply to comment")
         self.channels["ci"] = await self._ensure_text_channel("ci-status", "GITHUB", "GitHub Actions workflow run results")
+        # study-related channels are created by study_setup.py; just look them up
+        for cname in ("notes", "study-reminders"):
+            self.channels[cname] = discord.utils.get(g.text_channels, name=cname)
         await self._ensure_rules_prompt()
 
     async def _ensure_rules_prompt(self):
@@ -1451,6 +1520,51 @@ class PilotBot(discord.Client):
             log.exception("post_ci_run failed %s#%s", repo, run.get("id"))
             return None
 
+    # ---- daily reminders ----
+    async def _reminder_loop(self):
+        await asyncio.sleep(5)
+        while not self.is_closed():
+            try:
+                await self.check_reminders()
+            except Exception:
+                log.exception("reminder check failed")
+            await asyncio.sleep(30)
+
+    async def check_reminders(self) -> None:
+        now = datetime.now(timezone.utc)
+        for r in self.store.list_reminders(enabled_only=True):
+            try:
+                tz = ZoneInfo(r["tz"] or "Asia/Kolkata")
+            except Exception:
+                tz = ZoneInfo("Asia/Kolkata")
+            local = now.astimezone(tz)
+            if local.strftime("%H:%M") != r["time"]:
+                continue
+            today = local.strftime("%Y-%m-%d")
+            if r["last_sent"] == today:
+                continue
+            ch = self.get_channel(int(r["channel_id"]))
+            if ch is None:
+                try:
+                    ch = await self.fetch_channel(int(r["channel_id"]))
+                except Exception:
+                    ch = None
+            if not isinstance(ch, discord.TextChannel):
+                continue
+            embed = discord.Embed(
+                title="⏰ Daily reminder",
+                description=r["message"],
+                color=discord.Color.gold(),
+                timestamp=now,
+            )
+            embed.set_footer(text=f"Daily · {r['time']} {r['tz']} · change with /reminder")
+            try:
+                await ch.send(content=(f"<@{self.owner_id}>" if self.owner_id else None), embed=embed)
+                self.store.mark_reminder_sent(int(r["reminder_id"]), today)
+                log.info("Sent daily reminder %s (#%s)", r["reminder_id"], ch.name)
+            except Exception:
+                log.exception("failed to send reminder %s", r["reminder_id"])
+
     # ---- Discord -> GitHub ----
     async def on_message(self, message: discord.Message):
         if message.author.bot or message.webhook_id:
@@ -1852,6 +1966,82 @@ class PilotBot(discord.Client):
             repos = self.store.watched_repos()
             text = "\n".join(f"• `{r}`" for r in repos) if repos else "_none_"
             await interaction.followup.send(f"**Watched repos ({len(repos)})**\n{text}"[:1900], ephemeral=True)
+
+        @self.tree.command(name="reminder", description="Set a daily reminder (e.g. study reminder) in #study-reminders")
+        @app_commands.describe(time="24-hour time HH:MM", message="Reminder text", channel="Channel to post in (default #study-reminders)", tz="IANA timezone (default Asia/Kolkata)")
+        async def reminder_cmd(interaction: discord.Interaction, time: str, message: str, channel: Optional[discord.TextChannel] = None, tz: Optional[str] = None):
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            try:
+                time = time.strip()
+                if not re.match(r"^([01]\d|2[0-3]):[0-5]\d$", time):
+                    await interaction.followup.send("❌ Time must be 24-hour `HH:MM` (e.g. `19:00`).", ephemeral=True)
+                    return
+                tz_name = (tz or "Asia/Kolkata").strip()
+                try:
+                    zone = ZoneInfo(tz_name)
+                except Exception:
+                    await interaction.followup.send(f"❌ Unknown timezone `{tz_name}`. Example: `Asia/Kolkata`.", ephemeral=True)
+                    return
+                target = channel or self.channels.get("study-reminders")
+                if not isinstance(target, discord.TextChannel):
+                    if isinstance(interaction.channel, discord.TextChannel):
+                        target = interaction.channel
+                    else:
+                        await interaction.followup.send("❌ Could not find a text channel for the reminder.", ephemeral=True)
+                        return
+                self.store.set_reminder(time, tz_name, message.strip(), target.id, interaction.user.id)
+                now_local = datetime.now(zone)
+                h, m = map(int, time.split(":"))
+                next_dt = now_local.replace(hour=h, minute=m, second=0, microsecond=0)
+                if next_dt <= now_local:
+                    next_dt += timedelta(days=1)
+                ts = int(next_dt.timestamp())
+                await interaction.followup.send(
+                    f"✅ Daily reminder set for **{time} {tz_name}** in <#{target.id}>.\nNext: <t:{ts}:F> (<t:{ts}:R>)\nMessage: {message.strip()[:200]}",
+                    ephemeral=True,
+                )
+            except Exception as e:
+                await interaction.followup.send(f"❌ {e}", ephemeral=True)
+
+        @self.tree.command(name="reminder-off", description="Turn off daily reminders")
+        @app_commands.describe(channel="Only turn off reminders in this channel (empty = all)")
+        async def reminder_off_cmd(interaction: discord.Interaction, channel: Optional[discord.TextChannel] = None):
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            try:
+                n = self.store.disable_reminders(channel.id if channel else None)
+                await interaction.followup.send(f"✅ Disabled {n} reminder(s)." if n else "No active reminders found.", ephemeral=True)
+            except Exception as e:
+                await interaction.followup.send(f"❌ {e}", ephemeral=True)
+
+        @self.tree.command(name="reminder-status", description="Show active daily reminders")
+        async def reminder_status_cmd(interaction: discord.Interaction):
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            try:
+                rows = self.store.list_reminders(enabled_only=True)
+                if not rows:
+                    await interaction.followup.send("No active daily reminders. Set one with `/reminder`.", ephemeral=True)
+                    return
+                lines = [f"• <#{r['channel_id']}> — **{r['time']} {r['tz']}** · {r['message'][:120]}" for r in rows]
+                e = discord.Embed(title="Active daily reminders", description="\n".join(lines)[:4000], color=discord.Color.gold())
+                await interaction.followup.send(embed=e, ephemeral=True)
+            except Exception as e:
+                await interaction.followup.send(f"❌ {e}", ephemeral=True)
+
+        @self.tree.command(name="note", description="Save a note in #notes")
+        @app_commands.describe(text="Note text (Markdown supported)")
+        async def note_cmd(interaction: discord.Interaction, text: str):
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            try:
+                ch = self.channels.get("notes") or discord.utils.get(self.guild.text_channels, name="notes") if self.guild else None
+                if not isinstance(ch, discord.TextChannel):
+                    await interaction.followup.send("❌ #notes channel not found.", ephemeral=True)
+                    return
+                embed = discord.Embed(description=text[:4000], color=discord.Color.from_rgb(250, 204, 21), timestamp=datetime.now(timezone.utc))
+                embed.set_author(name=f"📝 Note by {interaction.user.display_name}", icon_url=interaction.user.display_avatar.url if interaction.user.display_avatar else None)
+                await ch.send(embed=embed)
+                await interaction.followup.send(f"✅ Note saved in <#{ch.id}>.", ephemeral=True)
+            except Exception as e:
+                await interaction.followup.send(f"❌ {e}", ephemeral=True)
 
         @self.tree.command(name="sync", description="Force refresh of repos issues/PRs and CI runs")
         async def sync_cmd(interaction: discord.Interaction):

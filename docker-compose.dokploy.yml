@@ -12,6 +12,9 @@ services:
       - POLL_INTERVAL=${POLL_INTERVAL:-60}
       - CI_POLL_INTERVAL=${CI_POLL_INTERVAL:-90}
       - WATCH_ALL_DEFAULT=${WATCH_ALL_DEFAULT:-true}
+      - WATCH_REPOS=${WATCH_REPOS:-an1ndra/Messages}
+      - DEVLOG_BRANCH=${DEVLOG_BRANCH:-Develop}
+      - RELEASE_POLL_INTERVAL=${RELEASE_POLL_INTERVAL:-180}
       - PING_ON_EVENTS=${PING_ON_EVENTS:-true}
     volumes:
       - github_pilot_data:/app/data

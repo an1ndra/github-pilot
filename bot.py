@@ -1825,15 +1825,23 @@ class PilotBot(discord.Client):
     async def poll_releases(self, *, first: bool = False) -> None:
         async with self._release_lock:
             watched = self.store.watched_repos()
+            initialized = self.store.get_meta("releases_initialized") == "1"
             for repo in watched:
                 try:
-                    releases = await self.gh.list_releases(repo, per_page=10)
+                    releases = await self.gh.list_releases(repo, per_page=100)
                 except GitHubError as e:
                     if e.status not in (403, 404):
                         log.debug("releases %s failed: %s", repo, e)
                     continue
                 except Exception:
                     log.exception("list_releases %s failed", repo)
+                    continue
+                if not initialized:
+                    # First poll ever (or first after upgrade): remember all existing
+                    # releases silently so restarts never replay historical ones.
+                    for rel in releases:
+                        if not rel.get("draft") and rel.get("id"):
+                            self.store.add_release(repo, rel, None)
                     continue
                 fresh = [
                     r
@@ -1842,11 +1850,11 @@ class PilotBot(discord.Client):
                     and r.get("id")
                     and not self.store.get_release(repo, int(r["id"]))
                 ]
-                if first:
-                    fresh = fresh[:3]
                 for rel in reversed(fresh):
-                    msg_id = await self.post_release(repo, rel, announce=not first)
+                    msg_id = await self.post_release(repo, rel, announce=True)
                     self.store.add_release(repo, rel, msg_id)
+            if not initialized:
+                self.store.set_meta("releases_initialized", "1")
             self.store.set_meta("releases_last_poll", iso(datetime.now(timezone.utc)))
 
     async def post_release(self, repo: str, rel: dict, *, announce: bool = True) -> Optional[int]:
@@ -1900,9 +1908,10 @@ class PilotBot(discord.Client):
     async def poll_devlog(self, *, first: bool = False) -> None:
         async with self._devlog_lock:
             watched = self.store.watched_repos()
+            initialized = self.store.get_meta("devlog_initialized") == "1"
             for repo in watched:
                 try:
-                    commits = await self.gh.list_commits(repo, DEVLOG_BRANCH, per_page=10)
+                    commits = await self.gh.list_commits(repo, DEVLOG_BRANCH, per_page=100)
                 except GitHubError as e:
                     if e.status not in (403, 404):
                         log.debug("commits %s failed: %s", repo, e)
@@ -1910,16 +1919,21 @@ class PilotBot(discord.Client):
                 except Exception:
                     log.exception("list_commits %s failed", repo)
                     continue
+                if not initialized:
+                    for c in commits:
+                        if c.get("sha"):
+                            self.store.add_commit(repo, c, None)
+                    continue
                 fresh = [
                     c
                     for c in commits
                     if c.get("sha") and not self.store.has_commit(repo, c["sha"])
                 ]
-                if first:
-                    fresh = fresh[:5]
                 for c in reversed(fresh):
                     msg_id = await self.post_commit(repo, c)
                     self.store.add_commit(repo, c, msg_id)
+            if not initialized:
+                self.store.set_meta("devlog_initialized", "1")
             self.store.set_meta("devlog_last_poll", iso(datetime.now(timezone.utc)))
 
     async def post_commit(self, repo: str, c: dict) -> Optional[int]:

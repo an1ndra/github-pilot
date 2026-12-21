@@ -52,6 +52,13 @@ Member and Moderator — voice chat only.
 - **#ci-status**: each completed Actions run is posted with workflow, repo,
   branch, event, actor, commit, failed jobs and failing step names, plus a link
   to logs. Failures ping you. Initial start seeds runs from the last 24 h.
+- **#releases**: each non-draft GitHub release from the watched repo is posted
+  with its tag, author and full release notes.
+- **#dev-log**: commits on the dev branch (default `Develop`) are posted as a
+  chronological development log with title, body, author and commit link.
+- **Filtering**: every feed is restricted to `WATCH_REPOS` (default
+  `an1ndra/Messages` only). Comments authored by `github-actions[bot]` are
+  never mirrored as issue/PR replies.
 - **#bot-activity**: reserved for status/log messages.
 
 ### Slash commands
@@ -93,7 +100,8 @@ GitHub login).
   (`data/state.db`), two polling loops: issues/PRs every 60 s, Actions runs
   every 90 s.
 - Watches all repos you own/collaborate on with push access (non-archived,
-  issues enabled), minus `/unwatch` overrides.
+  issues enabled), minus `/unwatch` overrides, then filters to the
+  `WATCH_REPOS` allow-list (default: `an1ndra/Messages`).
 - PR check status comes from check-runs + combined commit status APIs for the
   PR head commit.
 - GitHub writes use your classic PAT (`repo`, `read:org`, no expiry) as

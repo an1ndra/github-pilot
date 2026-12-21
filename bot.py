@@ -884,6 +884,49 @@ def check_summary(runs: list[dict], combined_state: str) -> str:
     return f"✅ {passed} passed"
 
 
+def _is_table_separator(cells: list[str]) -> bool:
+    return bool(cells) and all(re.fullmatch(r":?-{3,}:?", c.replace(" ", "")) for c in cells)
+
+
+def render_discord_tables(text: str) -> str:
+    """Convert GitHub Markdown tables into aligned monospace code blocks.
+
+    Discord does not render pipe tables in embeds/messages, so the raw markup
+    shows up as plain text. Fenced code blocks preserve the column layout.
+    """
+    lines = text.splitlines()
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        if lines[i].strip().startswith("|") and lines[i].count("|") >= 2:
+            block: list[list[str]] = []
+            j = i
+            while j < len(lines) and lines[j].strip().startswith("|") and lines[j].count("|") >= 2:
+                raw = lines[j].strip().strip("|")
+                cells = []
+                for c in raw.split("|"):
+                    c = c.strip().replace("**", "").replace("__", "").replace("`", "")
+                    cells.append(c)
+                block.append(cells)
+                j += 1
+            rows = [row for row in block if not _is_table_separator(row)]
+            if rows:
+                ncols = max(len(r) for r in rows)
+                rows = [r + [""] * (ncols - len(r)) for r in rows]
+                widths = [max(len(r[c]) for r in rows) for c in range(ncols)]
+                rendered: list[str] = []
+                for idx, r in enumerate(rows):
+                    rendered.append("  ".join(r[c].ljust(widths[c]) for c in range(ncols)).rstrip())
+                    if idx == 0:
+                        rendered.append("  ".join("-" * widths[c] for c in range(ncols)))
+                out.append("```\n" + "\n".join(rendered) + "\n```")
+            i = j
+            continue
+        out.append(lines[i])
+        i += 1
+    return "\n".join(out)
+
+
 def run_conclusion_label(conclusion: str) -> tuple[str, discord.Color]:
     return {
         "success": ("✅ success", discord.Color.green()),
@@ -1813,7 +1856,7 @@ class PilotBot(discord.Client):
         tag = rel.get("tag_name") or ""
         name = rel.get("name") or tag or "release"
         title = f"🚀 {name}" + (f" · {tag}" if tag and tag not in name else "")
-        body = (rel.get("body") or "").strip() or "_No release notes provided._"
+        body = render_discord_tables((rel.get("body") or "").strip()) or "_No release notes provided._"
         if len(body) > 3800:
             body = body[:3797] + "..."
         e = discord.Embed(

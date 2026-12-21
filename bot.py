@@ -58,6 +58,17 @@ GUILD_ID = int(ENV.get("GUILD_ID") or os.environ.get("GUILD_ID") or "0")
 POLL_INTERVAL = int(ENV.get("POLL_INTERVAL") or "60")
 CI_POLL_INTERVAL = int(ENV.get("CI_POLL_INTERVAL") or "90")
 WATCH_ALL_DEFAULT = (ENV.get("WATCH_ALL_DEFAULT") or "true").lower() != "false"
+# Repository allow-list for every GitHub -> Discord feed (issues/PRs/CI/releases/dev-log).
+# Defaults to Messages only; use "*" to disable the filter.
+WATCH_REPOS = [
+    r.strip()
+    for r in (ENV.get("WATCH_REPOS") or os.environ.get("WATCH_REPOS") or "an1ndra/Messages").split(",")
+    if r.strip()
+]
+DEVLOG_BRANCH = ENV.get("DEVLOG_BRANCH") or os.environ.get("DEVLOG_BRANCH") or "Develop"
+RELEASE_POLL_INTERVAL = int(ENV.get("RELEASE_POLL_INTERVAL") or os.environ.get("RELEASE_POLL_INTERVAL") or "180")
+# GitHub comment authors that should never be mirrored as issue/PR replies.
+IGNORED_COMMENT_AUTHORS = {"github-actions[bot]"}
 FEED_LAYOUT = "feed-v4"
 
 
@@ -133,6 +144,29 @@ class Store:
                 updated_at TEXT,
                 posted_msg_id INTEGER,
                 PRIMARY KEY (repo, run_id)
+            );
+            CREATE TABLE IF NOT EXISTS releases (
+                repo TEXT NOT NULL,
+                release_id INTEGER NOT NULL,
+                tag_name TEXT,
+                name TEXT,
+                body TEXT,
+                html_url TEXT,
+                author TEXT,
+                published_at TEXT,
+                prerelease INTEGER DEFAULT 0,
+                posted_msg_id INTEGER,
+                PRIMARY KEY (repo, release_id)
+            );
+            CREATE TABLE IF NOT EXISTS commits (
+                repo TEXT NOT NULL,
+                sha TEXT NOT NULL,
+                message TEXT,
+                author TEXT,
+                url TEXT,
+                committed_at TEXT,
+                posted_msg_id INTEGER,
+                PRIMARY KEY (repo, sha)
             );
             CREATE TABLE IF NOT EXISTS reminders (
                 reminder_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -249,16 +283,19 @@ class Store:
         self.db.commit()
 
     def watched_repos(self) -> list[str]:
-        rows = self.db.execute(
-            """
+        q = """
             SELECT r.full_name FROM repos r
             LEFT JOIN repo_overrides o ON o.full_name = r.full_name
             WHERE COALESCE(o.watched, ?) = 1
               AND r.push = 1 AND r.archived = 0 AND r.has_issues = 1
-            ORDER BY r.full_name
-            """,
-            (1 if WATCH_ALL_DEFAULT else 0,),
-        ).fetchall()
+            """
+        args: list[Any] = [1 if WATCH_ALL_DEFAULT else 0]
+        allow = [repo for repo in WATCH_REPOS if repo != "*"]
+        if allow:
+            q += " AND r.full_name IN (%s)" % ",".join("?" for _ in allow)
+            args.extend(allow)
+        q += " ORDER BY r.full_name"
+        rows = self.db.execute(q, args).fetchall()
         return [r["full_name"] for r in rows]
 
     def all_known_repos(self) -> list[str]:
@@ -445,6 +482,57 @@ class Store:
             "SELECT * FROM items WHERE repo=? AND kind='pr' AND state IN ('open','draft') AND head_ref=?",
             (repo, branch),
         ).fetchall()
+
+    # ---- releases / dev-log commits ----
+    def get_release(self, repo: str, release_id: int) -> Optional[sqlite3.Row]:
+        return self.db.execute(
+            "SELECT * FROM releases WHERE repo=? AND release_id=?", (repo, release_id)
+        ).fetchone()
+
+    def add_release(self, repo: str, rel: dict, posted_msg_id: Optional[int]) -> None:
+        self.db.execute(
+            """INSERT OR REPLACE INTO releases(repo,release_id,tag_name,name,body,html_url,author,published_at,prerelease,posted_msg_id)
+               VALUES(?,?,?,?,?,?,?,?,?,?)""",
+            (
+                repo,
+                int(rel["id"]),
+                rel.get("tag_name") or "",
+                rel.get("name") or "",
+                (rel.get("body") or "")[:4000],
+                rel.get("html_url") or "",
+                (rel.get("author") or {}).get("login", "") if isinstance(rel.get("author"), dict) else "",
+                rel.get("published_at") or rel.get("created_at") or "",
+                int(bool(rel.get("prerelease"))),
+                posted_msg_id,
+            ),
+        )
+        self.db.commit()
+
+    def has_commit(self, repo: str, sha: str) -> bool:
+        r = self.db.execute(
+            "SELECT 1 FROM commits WHERE repo=? AND sha=?", (repo, sha)
+        ).fetchone()
+        return r is not None
+
+    def add_commit(self, repo: str, c: dict, posted_msg_id: Optional[int]) -> None:
+        commit = c.get("commit") or {}
+        author = (c.get("author") or {}).get("login") if isinstance(c.get("author"), dict) else ""
+        if not author:
+            author = (commit.get("author") or {}).get("name", "")
+        self.db.execute(
+            """INSERT OR REPLACE INTO commits(repo,sha,message,author,url,committed_at,posted_msg_id)
+               VALUES(?,?,?,?,?,?,?)""",
+            (
+                repo,
+                c.get("sha") or "",
+                commit.get("message") or "",
+                author,
+                c.get("html_url") or "",
+                (commit.get("committer") or {}).get("date") or (commit.get("author") or {}).get("date") or "",
+                posted_msg_id,
+            ),
+        )
+        self.db.commit()
 
 
 # --------------------------------------------------------------------------- #
@@ -639,6 +727,17 @@ class GitHub:
     async def list_workflows(self, repo: str) -> list[dict]:
         data = await self.request("GET", f"/repos/{repo}/actions/workflows", params={"per_page": 100})
         return (data.get("workflows") or []) if isinstance(data, dict) else []
+
+    async def list_releases(self, repo: str, per_page: int = 10) -> list[dict]:
+        data = await self.request("GET", f"/repos/{repo}/releases", params={"per_page": per_page})
+        return data if isinstance(data, list) else []
+
+    async def list_commits(self, repo: str, sha: str = "", per_page: int = 10) -> list[dict]:
+        params: dict[str, Any] = {"per_page": per_page}
+        if sha:
+            params["sha"] = sha
+        data = await self.request("GET", f"/repos/{repo}/commits", params=params)
+        return data if isinstance(data, list) else []
 
     async def rerun(self, repo: str, run_id: int, failed_only: bool = False) -> None:
         endpoint = "rerun-failed-jobs" if failed_only else "rerun"
@@ -867,7 +966,12 @@ class AssignModal(discord.ui.Modal):
         self.pilot = cog
         self.repo = repo
         self.number = number
-        self.users = discord.ui.TextInput(label="GitHub usernames (comma separated, empty = clear)", required=False, max_length=300)
+        self.users = discord.ui.TextInput(
+            label="GitHub usernames (comma separated)",
+            placeholder="e.g. an1ndra, dependabot[bot] — empty clears",
+            required=False,
+            max_length=300,
+        )
         self.add_item(self.users)
 
     async def on_submit(self, interaction: discord.Interaction):
@@ -883,6 +987,108 @@ class AssignModal(discord.ui.Modal):
         except Exception as e:
             log.exception("assign modal failed")
             await interaction.followup.send(f"❌ Failed: {e}", ephemeral=True)
+
+
+class LabelsView(discord.ui.View):
+    """Ephemeral multi-select label picker showing the repo's existing labels."""
+
+    def __init__(self, cog: "PilotBot", repo: str, number: int, is_pr: bool, all_labels: list[str], current: list[str]):
+        super().__init__(timeout=180)
+        self.pilot = cog
+        self.repo = repo
+        self.number = number
+        self.is_pr = is_pr
+        self.current = set(current)
+        # Current labels first (so they are never cut off), then the rest alphabetically.
+        ordered = [l for l in current if l in all_labels] + sorted(l for l in all_labels if l not in self.current)
+        seen: set[str] = set()
+        labels: list[str] = []
+        for l in ordered:
+            if l and l not in seen:
+                seen.add(l)
+                labels.append(l)
+        self.labels = labels
+        options = [
+            discord.SelectOption(label=l[:100], value=l[:100], default=(l in self.current))
+            for l in labels[:25]
+        ]
+        self.select = discord.ui.Select(
+            placeholder="Choose labels to apply..." if options else "No labels in this repo",
+            min_values=0,
+            max_values=max(1, len(options)),
+            options=options,
+            disabled=not options,
+        )
+        self.select.callback = self.on_select
+        self.add_item(self.select)
+
+    async def on_select(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        values = interaction.data.get("values", []) if interaction.data else []
+        selected = set(values)
+        add = [l for l in values if l not in self.current]
+        remove = [l for l in self.current if l not in selected]
+        try:
+            if add:
+                await self.pilot.gh.add_labels(self.repo, self.number, add)
+            for lbl in remove:
+                await self.pilot.gh.remove_label(self.repo, self.number, lbl)
+            await self.pilot.refresh_item(self.repo, self.number)
+            parts = []
+            if add:
+                parts.append("Added: " + ", ".join(add))
+            if remove:
+                parts.append("Removed: " + ", ".join(remove))
+            detail = " · ".join(parts) if parts else "No label changes."
+            await interaction.followup.send(
+                f"✅ Labels on {self.repo}#{self.number} updated. {detail}", ephemeral=True
+            )
+        except Exception as e:
+            log.exception("labels select failed")
+            await interaction.followup.send(f"❌ Failed: {e}", ephemeral=True)
+
+
+class CloseReasonView(discord.ui.View):
+    """Ephemeral close confirmation with GitHub state reasons."""
+
+    def __init__(self, cog: "PilotBot", repo: str, number: int, is_pr: bool):
+        super().__init__(timeout=180)
+        self.pilot = cog
+        self.repo = repo
+        self.number = number
+        self.is_pr = is_pr
+        if is_pr:
+            options = [("Close PR", None, discord.ButtonStyle.danger, "🔒")]
+        else:
+            options = [
+                ("Completed", "completed", discord.ButtonStyle.success, "✅"),
+                ("Not planned", "not_planned", discord.ButtonStyle.secondary, "🚫"),
+                ("Duplicate", "duplicate", discord.ButtonStyle.danger, "🔁"),
+            ]
+        for label, reason, style, emoji in options:
+            btn = discord.ui.Button(label=label, style=style, emoji=emoji)
+            btn.callback = self._make_callback(reason)
+            self.add_item(btn)
+
+    def _make_callback(self, reason: Optional[str]):
+        async def callback(interaction: discord.Interaction):
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            try:
+                if self.is_pr:
+                    await self.pilot.gh.update_pr(self.repo, self.number, state="closed")
+                    msg = f"🔒 Closed PR {self.repo}#{self.number}."
+                else:
+                    fields: dict[str, Any] = {}
+                    if reason:
+                        fields["state_reason"] = reason
+                    await self.pilot.gh.set_state(self.repo, self.number, "closed", **fields)
+                    msg = f"🔒 Closed issue {self.repo}#{self.number}" + (f" as **{reason.replace('_', ' ')}**." if reason else ".")
+                await self.pilot.refresh_item(self.repo, self.number)
+                await interaction.followup.send(msg, ephemeral=True)
+            except Exception as e:
+                log.exception("close reason failed")
+                await interaction.followup.send(f"❌ Failed: {e}", ephemeral=True)
+        return callback
 
 
 class RulesView(discord.ui.View):
@@ -959,30 +1165,50 @@ class ItemView(discord.ui.View):
         await interaction.response.send_modal(CommentModal(self.pilot, self.repo, self.number, self.is_pr))
 
     async def on_labels(self, interaction: discord.Interaction):
-        await interaction.response.send_modal(LabelsModal(self.pilot, self.repo, self.number, self.is_pr))
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            row = self.pilot.store.get_item(self.repo, self.number)
+            current = self.pilot.store.item_labels(row) if row else []
+            repo_labels = await self.pilot.gh.repo_labels(self.repo)
+            all_labels = [l["name"] for l in repo_labels if isinstance(l, dict) and l.get("name")]
+            if not all_labels and not current:
+                await interaction.followup.send(f"No labels are available in {self.repo}.", ephemeral=True)
+                return
+            view = LabelsView(self.pilot, self.repo, self.number, self.is_pr, all_labels, current)
+            note = f"Select labels for **{self.repo}#{self.number}**."
+            if len(view.labels) > 25:
+                note += f" (showing 25 of {len(view.labels)} labels)"
+            await interaction.followup.send(note, view=view, ephemeral=True)
+        except Exception as e:
+            log.exception("labels picker failed")
+            await interaction.followup.send(f"❌ Could not load labels: {e}", ephemeral=True)
 
     async def on_assign(self, interaction: discord.Interaction):
         await interaction.response.send_modal(AssignModal(self.pilot, self.repo, self.number, self.is_pr))
 
     async def on_toggle(self, interaction: discord.Interaction):
+        row = self.pilot.store.get_item(self.repo, self.number)
+        cur = row["state"] if row else self.state
+        if cur in ("open", "draft"):
+            prompt = (
+                "Choose a reason to close this PR:"
+                if self.is_pr
+                else "Choose a reason to close this issue:"
+            )
+            await interaction.response.send_message(
+                prompt,
+                view=CloseReasonView(self.pilot, self.repo, self.number, self.is_pr),
+                ephemeral=True,
+            )
+            return
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
-            row = self.pilot.store.get_item(self.repo, self.number)
-            cur = row["state"] if row else self.state
-            if cur in ("open", "draft"):
-                if self.is_pr:
-                    await self.pilot.gh.update_pr(self.repo, self.number, state="closed")
-                else:
-                    await self.pilot.gh.set_state(self.repo, self.number, "closed")
-                msg = f"🔒 Closed {self.repo}#{self.number}."
+            if self.is_pr:
+                await self.pilot.gh.update_pr(self.repo, self.number, state="open")
             else:
-                if self.is_pr:
-                    await self.pilot.gh.update_pr(self.repo, self.number, state="open")
-                else:
-                    await self.pilot.gh.set_state(self.repo, self.number, "open")
-                msg = f"🔓 Reopened {self.repo}#{self.number}."
+                await self.pilot.gh.set_state(self.repo, self.number, "open", state_reason="reopened")
             await self.pilot.refresh_item(self.repo, self.number)
-            await interaction.followup.send(msg, ephemeral=True)
+            await interaction.followup.send(f"🔓 Reopened {self.repo}#{self.number}.", ephemeral=True)
         except Exception as e:
             log.exception("toggle failed")
             await interaction.followup.send(f"❌ Failed: {e}", ephemeral=True)
@@ -1006,6 +1232,8 @@ class PilotBot(discord.Client):
         self._ready_done = False
         self._poll_lock = asyncio.Lock()
         self._ci_lock = asyncio.Lock()
+        self._release_lock = asyncio.Lock()
+        self._devlog_lock = asyncio.Lock()
         self._checks_cache: dict[tuple[str, str], tuple[float, str]] = {}
 
     # ---- lifecycle ----
@@ -1028,6 +1256,8 @@ class PilotBot(discord.Client):
         self._register_loaded_views()
         asyncio.create_task(self._poll_loop())
         asyncio.create_task(self._ci_loop())
+        asyncio.create_task(self._release_loop())
+        asyncio.create_task(self._devlog_loop())
         asyncio.create_task(self._reminder_loop())
 
     def _seed_default_reminder(self) -> None:
@@ -1073,6 +1303,8 @@ class PilotBot(discord.Client):
         self.channels["issues"] = await self._ensure_text_channel("issues", "GITHUB", "GitHub issues — one card per issue; reply to a card to comment")
         self.channels["pull-requests"] = await self._ensure_text_channel("pull-requests", "GITHUB", "GitHub pull requests — one card per PR with CI checks; reply to comment")
         self.channels["ci"] = await self._ensure_text_channel("ci-status", "GITHUB", "GitHub Actions workflow run results")
+        self.channels["releases"] = await self._ensure_text_channel("releases", "GITHUB", "GitHub releases and release notes")
+        self.channels["dev-log"] = await self._ensure_text_channel("dev-log", "GITHUB", "GitHub commits — development log")
         # study-related channels are created by study_setup.py; just look them up
         for cname in ("notes", "study-reminders"):
             self.channels[cname] = discord.utils.get(g.text_channels, name=cname)
@@ -1317,6 +1549,9 @@ class PilotBot(discord.Client):
             if self.store.has_comment(repo, cid):
                 continue
             author = (c.get("user") or {}).get("login", "unknown")
+            if author in IGNORED_COMMENT_AUTHORS:
+                self.store.add_comment(repo, number, cid, author, None)
+                continue
             body = (c.get("body") or "").strip()
             if len(body) > 1800:
                 body = body[:1797] + "..."
@@ -1518,6 +1753,167 @@ class PilotBot(discord.Client):
             return msg.id
         except Exception:
             log.exception("post_ci_run failed %s#%s", repo, run.get("id"))
+            return None
+
+    # ---- releases / dev log ----
+    async def _release_loop(self):
+        await asyncio.sleep(7)
+        first = True
+        while not self.is_closed():
+            try:
+                await self.poll_releases(first=first)
+                first = False
+            except Exception:
+                log.exception("release poll failed")
+            await asyncio.sleep(RELEASE_POLL_INTERVAL)
+
+    @staticmethod
+    def _embed_ts(value: str) -> Optional[datetime]:
+        if not value:
+            return None
+        try:
+            return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        except Exception:
+            try:
+                return datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except Exception:
+                return None
+
+    async def poll_releases(self, *, first: bool = False) -> None:
+        async with self._release_lock:
+            watched = self.store.watched_repos()
+            for repo in watched:
+                try:
+                    releases = await self.gh.list_releases(repo, per_page=10)
+                except GitHubError as e:
+                    if e.status not in (403, 404):
+                        log.debug("releases %s failed: %s", repo, e)
+                    continue
+                except Exception:
+                    log.exception("list_releases %s failed", repo)
+                    continue
+                fresh = [
+                    r
+                    for r in releases
+                    if not r.get("draft")
+                    and r.get("id")
+                    and not self.store.get_release(repo, int(r["id"]))
+                ]
+                if first:
+                    fresh = fresh[:3]
+                for rel in reversed(fresh):
+                    msg_id = await self.post_release(repo, rel, announce=not first)
+                    self.store.add_release(repo, rel, msg_id)
+            self.store.set_meta("releases_last_poll", iso(datetime.now(timezone.utc)))
+
+    async def post_release(self, repo: str, rel: dict, *, announce: bool = True) -> Optional[int]:
+        ch = self.channels.get("releases")
+        if ch is None:
+            return None
+        tag = rel.get("tag_name") or ""
+        name = rel.get("name") or tag or "release"
+        title = f"🚀 {name}" + (f" · {tag}" if tag and tag not in name else "")
+        body = (rel.get("body") or "").strip() or "_No release notes provided._"
+        if len(body) > 3800:
+            body = body[:3797] + "..."
+        e = discord.Embed(
+            title=title[:250],
+            url=rel.get("html_url") or None,
+            description=body,
+            color=discord.Color.green(),
+        )
+        ts = self._embed_ts(rel.get("published_at") or rel.get("created_at") or "")
+        if ts:
+            e.timestamp = ts
+        author = (rel.get("author") or {}).get("login", "") if isinstance(rel.get("author"), dict) else ""
+        if author:
+            e.add_field(name="Author", value=f"@{author}", inline=True)
+        if tag:
+            e.add_field(name="Tag", value=f"`{tag}`", inline=True)
+        e.add_field(name="Repository", value=f"[{repo}](https://github.com/{repo})", inline=True)
+        if rel.get("prerelease"):
+            e.add_field(name="Pre-release", value="yes", inline=True)
+        content = None
+        if announce:
+            content = self._ping_prefix() + f"🚀 New release **{tag or name}** in **{repo}**"
+        try:
+            msg = await ch.send(content=content, embed=e)
+            return msg.id
+        except Exception:
+            log.exception("post_release failed %s", rel.get("id"))
+            return None
+
+    async def _devlog_loop(self):
+        await asyncio.sleep(9)
+        first = True
+        while not self.is_closed():
+            try:
+                await self.poll_devlog(first=first)
+                first = False
+            except Exception:
+                log.exception("dev-log poll failed")
+            await asyncio.sleep(RELEASE_POLL_INTERVAL)
+
+    async def poll_devlog(self, *, first: bool = False) -> None:
+        async with self._devlog_lock:
+            watched = self.store.watched_repos()
+            for repo in watched:
+                try:
+                    commits = await self.gh.list_commits(repo, DEVLOG_BRANCH, per_page=10)
+                except GitHubError as e:
+                    if e.status not in (403, 404):
+                        log.debug("commits %s failed: %s", repo, e)
+                    continue
+                except Exception:
+                    log.exception("list_commits %s failed", repo)
+                    continue
+                fresh = [
+                    c
+                    for c in commits
+                    if c.get("sha") and not self.store.has_commit(repo, c["sha"])
+                ]
+                if first:
+                    fresh = fresh[:5]
+                for c in reversed(fresh):
+                    msg_id = await self.post_commit(repo, c)
+                    self.store.add_commit(repo, c, msg_id)
+            self.store.set_meta("devlog_last_poll", iso(datetime.now(timezone.utc)))
+
+    async def post_commit(self, repo: str, c: dict) -> Optional[int]:
+        ch = self.channels.get("dev-log")
+        if ch is None:
+            return None
+        sha = c.get("sha") or ""
+        commit = c.get("commit") or {}
+        raw = (commit.get("message") or "").strip()
+        lines = raw.splitlines()
+        title = lines[0] if lines else sha[:7]
+        body = "\n".join(lines[1:]).strip()
+        author = (c.get("author") or {}).get("login") if isinstance(c.get("author"), dict) else ""
+        author_name = (commit.get("author") or {}).get("name") or ""
+        e = discord.Embed(
+            title=f"📝 {title}"[:250],
+            url=c.get("html_url") or f"https://github.com/{repo}/commit/{sha}",
+            description=(body[:1800] if body else None),
+            color=discord.Color.blurple(),
+        )
+        ts = self._embed_ts(
+            (commit.get("committer") or {}).get("date")
+            or (commit.get("author") or {}).get("date")
+            or ""
+        )
+        if ts:
+            e.timestamp = ts
+        e.add_field(name="Repository", value=f"[{repo}](https://github.com/{repo})", inline=True)
+        e.add_field(name="Branch", value=f"`{DEVLOG_BRANCH}`", inline=True)
+        e.add_field(name="Commit", value=f"`{sha[:7]}`", inline=True)
+        if author or author_name:
+            e.add_field(name="Author", value=f"@{author}" if author else author_name, inline=True)
+        try:
+            msg = await ch.send(embed=e)
+            return msg.id
+        except Exception:
+            log.exception("post_commit failed %s", sha[:7])
             return None
 
     # ---- daily reminders ----
@@ -2050,7 +2446,9 @@ class PilotBot(discord.Client):
                 await self.sync_repos()
                 await self.poll_once(sync_repos=False)
                 await self.poll_ci(sync_repos=False)
-                await interaction.followup.send("✅ Synced issues, PRs and CI runs.", ephemeral=True)
+                await self.poll_releases()
+                await self.poll_devlog()
+                await interaction.followup.send("✅ Synced issues, PRs, CI runs, releases and dev log.", ephemeral=True)
             except Exception as e:
                 await interaction.followup.send(f"❌ {e}", ephemeral=True)
 
